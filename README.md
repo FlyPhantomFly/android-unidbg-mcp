@@ -20,6 +20,11 @@ java -jar target/unidbg-mcp.jar        # boots the emulator, serves MCP on http:
 Compared against the source-built deployment: the same target library
 (`libb794.so`) loads at the same base address (`0x12000000`) either way.
 
+The runner also takes an optional library path and port:
+`java -jar target/unidbg-mcp.jar /path/to/lib.so 9241`. CLI arguments take
+precedence over the `UNIDBG_LIB`/`UNIDBG_PORT` environment variables, which in
+turn override the defaults (empty emulator, port 9239).
+
 ```
 OpenCode session
   └─ npx mcp-remote (stdio ⇄ SSE bridge, spawned per session)
@@ -35,11 +40,11 @@ OpenCode session
 - The MCP server layer — `com.github.unidbg.mcp` (`McpServer`, `McpTools`,
   `McpSession`, `MergedInputStream`) — already lives in upstream unidbg. The
   upstream maintainer added it in March 2026; it is present in the `v0.9.9`
-  tag and at master `30911d7e`, and the compiled classes ship inside the
-  published JitPack artifacts.
+  tag and unchanged through the pinned commit `30911d7e`, and the compiled
+  classes ship inside the published JitPack artifacts.
 - What this repo adds on top:
   - a standalone Maven build: a fat jar you can run with `java -jar`, with
-    dependencies pinned to upstream master commit `30911d7e` via JitPack
+    dependencies pinned to the upstream commit `30911d7e` via JitPack
   - a parameterized runner (`src/main/java/McpServer.java`): configuration
     from CLI args or the `UNIDBG_LIB`/`UNIDBG_PORT` environment variables,
     automatic target-library loading with `JNI_OnLoad`, and the
@@ -63,6 +68,9 @@ OpenCode session
   - LogCat guest paths are contained under the emulator rootDir (#795)
   - ELF modules without `DT_SYMTAB` (packed/obfuscated SOs) use an empty
     symbol locator for relocations instead of failing to load (#793)
+- Upstream master has one more commit since the pin as of 2026-12-07
+  (`5d875ee0`, a fix to the iOS `gpb.js` asset). The Android build does not
+  include `unidbg-ios`, so the pin does not need to move for it.
 - That also means there is nothing to PR upstream for the MCP layer itself —
   it is already there. If you do want to contribute, the runner and the
   deployment guide are the natural candidates, ideally packaged as a small
@@ -87,7 +95,8 @@ systemd/overlay-mode/unidbg-mcp@.service  Alternative unit (mvnw exec:java insid
                                        source checkout — the originally deployed variant)
 systemd/override.conf                  Drop-in pinning Java 21 for the service
 slots/slot-1.conf, slots/slot-2.conf   Per-slot config: port + target library path
-docs/unidbg-mcp-setup.md               Full annotated walkthrough (source-overlay path)
+docs/unidbg-mcp-setup.md               Full annotated walkthrough of the original
+                                       `~/unidbg` overlay deployment (historical paths)
 LICENSE                                Apache-2.0, inherited from vendored upstream code
 ```
 
@@ -108,9 +117,10 @@ All tools are synchronous wrappers around a shared emulator. Call
 count. All addresses are hex strings (`"0x12000000"`); sizes are integers.
 
 This is the toolset the server exposes for an Android/ARM64 emulator. Running
-an iOS emulator additionally surfaces ObjC introspection tools
-(`dump_objc_class`, `dump_gpb_protobuf`), which call the Objective-C runtime
-and will modify registers and stack — see the operational notes below.
+an iOS emulator additionally surfaces four ObjC introspection tools
+(`inspect_objc_msg`, `get_objc_class_name`, `dump_objc_class`,
+`dump_gpb_protobuf`); the dump variants call the Objective-C runtime and will
+modify registers and stack — see the operational notes below.
 
 ### Status & runtime
 
@@ -421,19 +431,22 @@ Use this when the MCP has to run against a locally-built unidbg source tree
 artifacts. This is how the currently deployed slot 1 runs.
 
 1. Clone unidbg and build: `git clone https://github.com/zhkl0228/unidbg.git
-   ~/unidbg && cd ~/unidbg && ./mvnw install -DskipTests -Dgpg.skip=true`
-2. Copy the sources from this repo into the same relative paths:
+   ~/github/unidbg && cd ~/github/unidbg && ./mvnw install -DskipTests -Dgpg.skip=true`
+2. Copy the sources from this repo into the same relative paths (the maintained
+   checkout already carries them on its `deployment` branch, so this is only
+   needed for a fresh clone):
    ```bash
-   cp -r src/main/java/com/github/unidbg/mcp ~/unidbg/unidbg-api/src/main/java/com/github/unidbg/
-   cp src/main/java/McpServer.java           ~/unidbg/unidbg-android/src/test/java/
+   cp -r src/main/java/com/github/unidbg/mcp ~/github/unidbg/unidbg-api/src/main/java/com/github/unidbg/
+   cp src/main/java/McpServer.java           ~/github/unidbg/unidbg-android/src/test/java/
    ```
-3. Compile: `cd ~/unidbg/unidbg-android && ../mvnw test-compile -Dmaven.test.skip=false`
+3. Compile: `cd ~/github/unidbg/unidbg-android && ../mvnw test-compile -Dmaven.test.skip=false`
 4. Install the overlay-mode unit instead:
    `cp systemd/overlay-mode/unidbg-mcp@.service ~/.config/systemd/user/`
-   (it runs `mvnw exec:java` with `WorkingDirectory=%h/unidbg/unidbg-android`)
+   (it runs `mvnw exec:java` with `WorkingDirectory=%h/github/unidbg/unidbg-android`)
 5. Continue with steps 3–6 above (slot configs, start, OpenCode config, verify).
 
-`docs/unidbg-mcp-setup.md` is the original annotated walkthrough of this path.
+`docs/unidbg-mcp-setup.md` is the original annotated walkthrough of the
+`~/unidbg` overlay path, from before the checkout moved to `~/github/unidbg`.
 
 ---
 
@@ -449,21 +462,20 @@ artifacts. This is how the currently deployed slot 1 runs.
 | Clear failed state | `systemctl --user reset-failed unidbg-mcp@N.service` |
 | Verify Java for the service | `systemctl --user show unidbg-mcp@N.service \| grep -i environment` |
 | Rebuild (standalone) | `cd ~/github/android-unidbg-mcp && JAVA_HOME=<jdk21> ./mvnw -B -DskipTests package && systemctl --user restart unidbg-mcp@N.service` |
-| Rebuild (overlay) | copy updated files into the unidbg checkout, `cd ~/unidbg/unidbg-android && ../mvnw test-compile -Dmaven.test.skip=false && systemctl --user restart unidbg-mcp@N.service` |
+| Rebuild (overlay) | copy updated files into the unidbg checkout, `cd ~/github/unidbg/unidbg-android && ../mvnw test-compile -Dmaven.test.skip=false && systemctl --user restart unidbg-mcp@N.service` |
 | Change slot target | edit `~/.config/unidbg/slot-N.conf`, then restart the slot |
 
 > Current deployment: slot 1 (port 9239, `libb794.so`) runs in overlay mode
-> from `~/unidbg/unidbg-android`. The standalone jar built from this repo
-> behaves identically (verified: same load base and size for `libb794.so`);
-> moving a slot over to it is just a matter of installing the unit from
-> `systemd/unidbg-mcp@.service` instead.
+> from `~/github/unidbg/unidbg-android` on the `deployment` branch (upstream
+> master plus one deployment commit). The `0.9.10-SNAPSHOT` module jars in
+> `~/.m2` were built from that checkout, and the deployed unit's
+> `WorkingDirectory` already points at it. The standalone jar built from this
+> repo behaves identically (verified: same load base and size for
+> `libb794.so`); moving a slot over to it is just a matter of installing the
+> unit from `systemd/unidbg-mcp@.service` instead.
 >
-> The unidbg checkout at `~/github/unidbg` (pinned upstream `30911d7e`, with
-> its own rewritten README) is the maintained overlay home going forward —
-> run `./mvnw install -DskipTests` there once to refresh the `0.9.10-SNAPSHOT`
-> module artifacts, then point the unit's `WorkingDirectory` at
-> `%h/github/unidbg/unidbg-android`. Its README is the deployment source of
-> truth; the `~/unidbg` checkout is the legacy copy.
+> The legacy `~/unidbg` checkout (at `e0d88a9`) is no longer referenced by
+> anything deployed and can be retired.
 
 ---
 

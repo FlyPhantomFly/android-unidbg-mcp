@@ -1,0 +1,103 @@
+---
+name: android-unidbg-mcp-code-review
+description: Code review for android-unidbg-mcp. Use whenever the user asks for a code review, a review before merge or push, a review of the current diff or latest release, a dated review summary, or a check that the unidbg pin, vendored MCP sources, docs, or deployed slots are still current. Inspects the working tree and recent commits, verifies pin currency and vendored-source identity against upstream unidbg, runs the build and the documented smoke test, audits tool-catalog/docs/deployment drift, and writes reports/SUMMARY-YYYY-MM-DD.md with the run date in the filename and title. Read-only unless the user explicitly asks for fixes; commit or push only when explicitly instructed.
+---
+
+# android-unidbg-mcp Code Review
+
+A review judges whether a change is correct, safe, tested, and consistent with this repo's unusual architecture — not a summary of the diff. The deliverable is a dated report under `reports/`, not a patch, unless the user explicitly asks you to fix what you find.
+
+## Standing facts about this repo (verify, don't assume)
+
+- **Two layers, two owners.** The MCP protocol layer `com.github.unidbg.mcp` (`McpServer`, `McpTools`, `McpSession`, `MergedInputStream`) is vendored from upstream unidbg, where it is upstream-owned code. It must stay byte-identical to the pinned upstream commit; the shade filter in `pom.xml` strips the artifact's copies so the vendored sources win. This repo's own code is the runner `src/main/java/McpServer.java` (CLI/env config, emulator boot, target load, queued tool-call poll loop) plus the build, systemd deployment and docs.
+- **Pin.** unidbg arrives from JitPack at commit `${unidbg.version}` (groupId `com.github.zhkl0228.unidbg`). JitPack's generated POMs are invalid, so every transitive dependency is pinned explicitly in `pom.xml`; those versions must match what unidbg declares at the pinned commit, not at some older tag.
+- **41 tools**, implemented in `src/main/java/com/github/unidbg/mcp/McpTools.java`, documented in the README tool catalog.
+- **Deployment.** systemd user template `unidbg-mcp@N.service`, slot configs under `~/.config/unidbg/slot-N.conf`. Slot 1 (port 9239) runs in overlay mode from the `~/github/unidbg` checkout on its local `deployment` branch (upstream master + exactly one deployment commit: runner, unit, slot configs, docs, README rewrite). The standalone fat jar (`target/unidbg-mcp.jar`, Main-Class `McpServer`) is the alternative mode. `master` in that checkout must stay a pristine upstream mirror so pulls fast-forward.
+- Java 11+ required; the deployed service pins Java 21 (`/usr/lib/jvm/java-21-openjdk-amd64`). Maven wrapper 3.9.9 — no system Maven needed.
+- Local-only and gitignored: `target/`, `dependency-reduced-pom.xml`, `mcp_consideration.md`, `mcp-playbook.md`.
+
+## Workflow
+
+### 1. Snapshot the change
+
+```bash
+git status --short
+git diff --stat
+git log --oneline -5
+```
+
+Record branch, HEAD, dirty/untracked files, and the exact diff reviewed. A review of a dirty tree describes that tree — say so explicitly.
+
+### 2. Pin and upstream currency
+
+```bash
+grep -n 'unidbg.version' pom.xml
+git -C ~/github/unidbg ls-remote origin master        # no fetch needed if network-shy
+git -C ~/github/unidbg log --oneline <pinned-sha>..origin/master
+```
+
+Classify each newer commit: Android-affecting, iOS-only, or CI/docs-only. A pin that lags only iOS or CI commits is still current for this Android server (the standalone build does not include `unidbg-ios`); state which is which rather than a bare "behind by N". Verify the JitPack artifact exists before trusting any build claim:
+
+```text
+https://jitpack.io/com/github/zhkl0228/unidbg/unidbg-api/<sha>/unidbg-api-<sha>.pom
+```
+
+### 3. Vendored-source identity
+
+Compare against the **pinned** commit, not whatever the local checkout has checked out:
+
+```bash
+diff -r src/main/java/com/github/unidbg/mcp \
+        ~/github/unidbg/unidbg-api/src/main/java/com/github/unidbg/mcp
+# if the checkout is at another commit, extract the pin first:
+git -C ~/github/unidbg archive <pin> unidbg-api/src/main/java/com/github/unidbg/mcp | tar -x -C /tmp/<dir>
+```
+
+Identical is the contract. Any divergence must be reported with the upstream commit it diverges from and why; if intentional, the README's "vendored identical" claim must change with it.
+
+### 4. Build and smoke test
+
+```bash
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./mvnw -B -DskipTests package
+UNIDBG_PORT=9299 UNIDBG_LIB=/home/dragon/targets/libb794.so \
+  timeout 40 java -jar target/unidbg-mcp.jar
+```
+
+Expect `[McpServer] loaded ... at 0x12000000 (size 0x17c000)` and `listening on http://localhost:9299/sse`, then a clean shutdown. Use a port no deployed slot uses (9239/9240 are live). If `libb794.so` is missing, use another target library and record that the base/size differ from the documented example. A green compile without the smoke test does not prove the runner boots — never report it as passed.
+
+### 5. Catalog, docs, and deployment drift
+
+- Count tool registrations in `McpTools.java` and compare with the README's "41 tools" and its parameter tables. When a slot is connected, `check_connection` + the tool list is the live cross-check.
+- README claims are falsifiable; check the load-bearing ones: pin sha, base address/size example, backend capability matrix, Java version, setup commands, `~/.m2`/JitPack behavior.
+- Repo copies (`systemd/`, `slots/`, and the `mcp/` copies in `~/github/unidbg`) versus deployed `~/.config/systemd/user/` and `~/.config/unidbg/`. Unit `WorkingDirectory`, override Java pin, unique ports, existing library paths.
+- Deployment evidence is `systemctl --user status` plus journal lines (`loaded ...`, `listening ...`), not the README's description.
+
+### 6. Review the change itself
+
+Read `references/review-checklist.md` first. Focus on changed files, then the contracts they touch. For every finding record: `file:line`, what is wrong and its impact, the evidence (command output or quoted code), severity (High / Medium / Low) and confidence, and the smallest correct fix. Do not report style preferences as defects; separate code bugs from environment and harness causes before calling a test failure a defect.
+
+### 7. Write the dated report
+
+Use `references/report-template.md`. Name the file `reports/SUMMARY-YYYY-MM-DD.md`; never overwrite an earlier summary. Add `reports/` to `.gitignore` if it is not already there.
+
+### 8. Fixes (only when asked)
+
+1. Fix only findings you agree with; say why for any you decline.
+2. Re-run the build **and** the smoke test after any behavioral fix, then re-check the affected deployment evidence.
+3. Update the same dated report with **Changes made** and **Verification** sections, including exact command output and remaining risks.
+4. Do not commit, tag, or push on your own; do it only when the user explicitly asks.
+
+## Verdicts
+
+- **APPROVE** — no blocking findings; at most informational notes.
+- **APPROVE WITH NITS** — Low findings or documentation drift only.
+- **REQUEST CHANGES** — a Medium/High correctness, safety, or test-coverage finding.
+- **BLOCK** — a change that breaks the runner or emulator boot, silently diverges the vendored layer, pins an artifact that does not resolve, or leaves a deployed slot broken.
+
+## Honesty rules
+
+- "Skipped" is not "passed"; list skips separately (no slot connected, no target library, no network).
+- Pin-currency claims need `git ls-remote`/`git log` evidence, not memory.
+- Deployment claims need systemctl/journal/port evidence, and stale `~/.m2` snapshots count as stale code.
+- A finding without a `file:line` or a command is an opinion, not a review result.
+- Never push, tag, or publish as part of a review.
