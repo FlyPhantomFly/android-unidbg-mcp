@@ -62,7 +62,7 @@ public class MergedInputStream extends InputStream {
         while (true) {
             int pipeAvail = pipeAvailable();
             if (pipeAvail > 0) {
-                return pipe.read(b, off, Math.min(len, pipeAvail));
+                return readLine(b, off, len);
             }
             int kbAvail = keyboardAvailable();
             if (kbAvail > 0) {
@@ -77,9 +77,28 @@ public class MergedInputStream extends InputStream {
         }
     }
 
+    /**
+     * LOCAL UB-01: every stop reads commands through a new Scanner, and lines that the previous one had read
+     * ahead are lost. Hand out one line per read, and report nothing more as available, so that none are.
+     */
+    private int readLine(byte[] b, int off, int len) throws IOException {
+        int count = 0;
+        while (count < len) {
+            int next = pipe.read();
+            if (next == -1) {
+                break;
+            }
+            b[off + count++] = (byte) next;
+            if (next == '\n') {
+                break;
+            }
+        }
+        return count;
+    }
+
     @Override
-    public int available() throws IOException {
-        return pipeAvailable() + keyboardAvailable();
+    public int available() {
+        return 0;
     }
 
     @Override

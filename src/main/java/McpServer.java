@@ -6,11 +6,15 @@ import com.github.unidbg.arm.backend.Unicorn2Factory;
 import com.github.unidbg.debugger.Debugger;
 import com.github.unidbg.linux.android.AndroidEmulatorBuilder;
 import com.github.unidbg.linux.android.AndroidResolver;
+import com.github.unidbg.linux.android.dvm.BaseVM;
 import com.github.unidbg.linux.android.dvm.DalvikModule;
 import com.github.unidbg.linux.android.dvm.VM;
 
 import java.io.File;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
 import com.github.unidbg.linux.android.dvm.AbstractJni;
 import com.github.unidbg.linux.android.dvm.DvmObject;
 import com.github.unidbg.linux.android.dvm.StringObject;
@@ -71,6 +75,25 @@ public class McpServer {
         return vm.addLocalObject(object);
     }
 
+    /** Nothing else frees the objects of earlier calls. Keep those that the next call uses. */
+    private static void releaseLocalRefs(VM vm, List<Long> arguments) {
+        List<DvmObject<?>> used = new ArrayList<>();
+        for (long argument : arguments) {
+            DvmObject<?> object = vm.getObject((int) argument);
+            if (object != null) {
+                used.add(object);
+            }
+        }
+        try {
+            Method release = BaseVM.class.getDeclaredMethod("deleteLocalRefs");
+            release.setAccessible(true);
+            release.invoke(vm);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+        used.forEach(vm::addLocalObject); // same handle as before: it is the object's hash code
+    }
+
     private static String describeJniObject(VM vm, long value) {
         DvmObject<?> object = (int) value == 0 ? null : vm.getObject((int) value);
         if (object == null) {
@@ -93,6 +116,9 @@ public class McpServer {
         try {
             // Priority: CLI arg[1] > UNIDBG_PORT env var > default 9239
             port = Integer.parseInt(args.length > 1 ? args[1] : System.getenv().getOrDefault("UNIDBG_PORT", "9239"));
+            if (port < 1 || port > 65535) {
+                throw new IllegalArgumentException("port must be between 1 and 65535, not " + port);
+            }
             File library = libPath == null || libPath.isEmpty() ? null : new File(libPath);
             emulator = boot(library == null || is64Bit(library));
             vm = emulator.createDalvikVM();
@@ -126,7 +152,7 @@ public class McpServer {
         server.setCallExtension(
                 "- JNIEnv*: \"env\". For Java_* and RegisterNatives functions: [\"env\", \"jclass:com/example/Foo\", ...]\n" +
                 "- jclass: \"jclass:com/example/Foo\", jstring: \"js:text\", jbyteArray: \"jb:48656c6c6f\"\n" + jniWarning,
-                arg -> jniArgument(jvm, arg), value -> describeJniObject(jvm, value));
+                numbers -> releaseLocalRefs(jvm, numbers), arg -> jniArgument(jvm, arg), value -> describeJniObject(jvm, value));
 
         // unidbg's debugger only reports breakpoints to its own mcpServer field, which is normally
         // set by the console "mcp" command. That command silently moves to another port when the

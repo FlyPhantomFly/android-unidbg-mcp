@@ -144,7 +144,7 @@ def tracing(s):
     if s.dynarmic:
         return "Failed" in r, "refused on Dynarmic"
     s.atol()
-    first = "trace_code" in (s.tool("poll_events", timeout_ms=2000) or "")
+    first = "trace_code" in (s.tool("poll_events", timeout_ms=2000, max_events=10000) or "")
     s.atol()
     second = "trace_code" in (s.tool("poll_events", timeout_ms=500) or "")
     return first and not second, f"events delivered={first}, still active on the next call={second}"
@@ -222,7 +222,7 @@ def leftover_stop(s):
         return True, "not applicable on Dynarmic"
     got = []
     # atoi's last block (+20 ldp, +24 ret) has neither an "ands" nor a next block; strlen has both
-    for tool, args in (("step_until_mnemonic", {"mnemonic": "ands"}), ("next_block", {})):
+    for tool, args in (("step_until_mnemonic", {"mnemonic": "ands"}), ("next_block", {}), ("step_into", {"count": 12})):
         s.tool("add_breakpoint", address=hex(s.sym("atoi") + 20), temporary=True)
         s.tool("call_symbol", module_name="libc.so", symbol_name="atoi", args=["s:42"])
         s.tool("poll_events", timeout_ms=2000)
@@ -286,9 +286,11 @@ def event_limit(s):
     buf = re.search(r"0x\w+", s.tool("allocate_memory", size=0x40000))[0]
     s.tool("trace_code", begin="0x12180000", end="0x12270000")
     s.tool("call_symbol", 60, module_name="libc.so", symbol_name="memset", args=[buf, "0", "0x40000"])
-    r = s.tool("poll_events", 30, timeout_ms=100) or ""
-    n = r.count('"event"')
-    return n == 10000 and "were dropped" in r and "0x2a" in (s.atol() or ""), f"{n} events kept, drop reported={'were dropped' in r}"
+    first = s.tool("poll_events", 30, timeout_ms=100) or ""
+    rest = s.tool("poll_events", 30, timeout_ms=100, max_events=20000) or ""
+    a, b = first.count('"event"'), rest.count('"event"')
+    ok = a == 200 and a + b == 10000 and "were dropped" in first and "9800 more" in first and "more event" not in rest
+    return ok and "0x2a" in (s.atol() or ""), f"{a} + {b} events, drop reported={'were dropped' in first}"
 
 
 def failed_call(s):
@@ -337,8 +339,9 @@ def bad_config(a):
     def code(lib, port, backend):
         return subprocess.run([a.java, "-jar", a.jar, lib, port], env={**os.environ, "UNIDBG_BACKEND": backend}, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode
-    got = [code("/nonexistent.so", "1", a.backend), code(a.jar, "1", a.backend), code(a.lib, "x", a.backend), code(a.lib, "1", "x")]
-    return got == [2] * 4, f"missing library, not ELF, bad port, bad backend -> {got}"
+    got = [code("/nonexistent.so", "1", a.backend), code(a.jar, "1", a.backend), code(a.lib, "x", a.backend),
+           code(a.lib, "99999", a.backend), code(a.lib, "1", "x")]
+    return got == [2] * 5, f"missing library, not ELF, bad port, port out of range, bad backend -> {got}"
 
 
 def null_call(s):
@@ -346,6 +349,93 @@ def null_call(s):
     time.sleep(1)
     rc = s.p.poll()
     return rc is None, "call_function without address: " + ("server survived" if rc is None else f"JVM died ({rc})")
+
+
+def missing_args(s):
+    """Every tool must refuse a call without its required arguments; assemble and patch used to abort the JVM."""
+    bad = []
+    for t in s.rpc("tools/list")["result"]["tools"]:
+        if t["inputSchema"].get("required") and "Missing" not in (s.tool(t["name"]) or ""):
+            bad.append(t["name"])
+    alias = s.tool("write_memory", address=re.search(r"0x\w+", s.tool("allocate_memory", size=16))[0], data="00") or ""
+    return not bad and "Written" in alias and "0x2a" in (s.atol() or ""), f"not refused: {bad}, alias -> {alias[:9]!r}, exit code {s.p.poll()}"
+
+
+def stop_then_use(s):
+    """The first tool call after stop_execution must work, and a mnemonic stop in the next call must be reported."""
+    if s.dynarmic:
+        return True, "not applicable on Dynarmic"
+    c = dict(module_name="libc.so")
+    refused = unreported = 0
+    start = time.time()
+    for _ in range(40):
+        if "added" not in (s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c) or ""):
+            refused += 1
+            continue
+        s.tool("call_symbol", symbol_name="atoi", args=["s:42"], **c)
+        s.tool("poll_events", timeout_ms=0)
+        s.tool("step_until_mnemonic", mnemonic="bl")
+        unreported += "breakpoint_hit" not in (s.tool("poll_events", timeout_ms=2000) or "")
+        s.tool("stop_execution")
+    return not refused and not unreported and "0x2a" in (s.atol() or ""), \
+        f"40 rounds in {time.time() - start:.1f}s: next call refused {refused}, stop not reported {unreported}"
+
+
+def double_resume(s):
+    """Two clients resume the same stop: only one may succeed, or the next breakpoint is skipped."""
+    if s.dynarmic:
+        return True, "not applicable on Dynarmic"
+    both = skipped = early = 0
+    at = s.sym("getpid")
+    # The loop between the two breakpoints runs longer than the two requests are apart.
+    for off, ins in ((0, "nop"), (4, "subs x0, x0, #1"), (8, f"b.ne #{hex(at + 4)}"), (12, "nop"), (16, "ret")):
+        s.tool("patch", address=hex(at + off), assembly=ins)
+    for off in (0, 12):
+        s.tool("add_breakpoint", address=hex(at + off))
+    with ThreadPoolExecutor(2) as pool:
+        for _ in range(30):
+            s.tool("call_function", address=hex(at), args=["0x400000"])
+            early += "breakpoint_hit" not in (s.tool("poll_events", timeout_ms=0) or "")  # queued before the PAUSED reply
+            r = list(pool.map(lambda _: s.tool("continue_execution") or "", range(2)))
+            both += all("Resumed" in x for x in r)
+            skipped += hex(at + 12) not in (s.tool("poll_events", timeout_ms=5000) or "")
+            s.tool("stop_execution")
+            s.drain()
+    return not (both or skipped or early), f"30 rounds: both accepted {both}, stop skipped {skipped}, PAUSED before its event {early}"
+
+
+def step_leftover(s):
+    """A step_over or step_out that is stopped half-way must not pause the next call, nor replace a breakpoint."""
+    if s.dynarmic:
+        return True, "not applicable on Dynarmic"
+    c = dict(module_name="libc.so")
+    atoi = s.sym("atoi")
+    seen = []
+    for own in (False, True):
+        s.tool("add_breakpoint", address=hex(atoi + 16), temporary=True)  # bl strtol
+        s.tool("add_breakpoint_by_symbol", symbol_name="strtol", temporary=True, **c)
+        if own:
+            s.tool("add_breakpoint", address=hex(atoi + 20))
+        s.tool("call_symbol", symbol_name="atoi", args=["s:42"], **c)
+        s.tool("poll_events", timeout_ms=1000)
+        s.tool("step_over")
+        seen.append(hex(s.sym("strtol")) in (s.tool("poll_events", timeout_ms=2000) or ""))
+        s.tool("stop_execution")
+        s.drain()
+        listed = s.tool("list_breakpoints") or ""
+        seen.append((hex(atoi + 20) in listed) == own and "temporary" not in listed)
+    return all(seen), f"paused inside, clean list; same with an own breakpoint there: {seen}"
+
+
+def jni_refs(s):
+    """Objects passed to a call are freed by the next call, unless it uses them."""
+    call = lambda *a: s.tool("call_symbol", module_name="libc.so", symbol_name="abs", args=list(a)) or ""
+    handles = [re.search(r"ret=0x(\w+)", call("js:hello" + str(i)))[1] for i in range(300)]
+    kept = "hello299" in call("0x" + handles[-1]) and "hello299" in call("0x" + handles[-1])
+    gone = "hello" not in call("0x" + handles[0])
+    histo = subprocess.run([s.jstack.replace("jstack", "jmap"), "-histo:live", str(s.p.pid)], capture_output=True, text=True, check=True).stdout
+    n = next((int(l.split()[1]) for l in histo.splitlines() if "dvm.StringObject" in l), 0)
+    return kept and gone and n < 10, f"used handle kept={kept}, old handle freed={gone}, {n} strings alive after 300 calls"
 
 
 def sse_leak(s):
@@ -380,7 +470,8 @@ def main():
     a.jar, a.lib = os.path.abspath(a.jar), os.path.abspath(a.lib)
     cases = [catalog, call, loopback_only, web_origin, assemble_address, patch_after_run,
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
-             wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, sse_leak]
+             wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
+             double_resume, step_leftover, jni_refs, sse_leak]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 

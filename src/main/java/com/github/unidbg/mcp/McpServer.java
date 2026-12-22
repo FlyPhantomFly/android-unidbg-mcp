@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongFunction;
 
@@ -36,7 +37,6 @@ public class McpServer {
     private HttpServer httpServer;
     private ExecutorService executor;
     private PipedOutputStream commandPipe;
-    private PipedInputStream commandIn;
     private InputStream originalIn;
     private volatile boolean debugIdle;
     private final BlockingQueue<JSONObject> eventQueue = new LinkedBlockingQueue<>();
@@ -56,7 +56,7 @@ public class McpServer {
 
     public void start() throws IOException {
         commandPipe = new PipedOutputStream();
-        commandIn = new PipedInputStream(commandPipe, 4096);
+        InputStream commandIn = new PipedInputStream(commandPipe, 65536);
 
         originalIn = System.in;
         System.setIn(new MergedInputStream(originalIn, commandIn));
@@ -176,54 +176,48 @@ public class McpServer {
         }
     }
 
-    /**
-     * Resume emulation from the debugger loop. Tools are refused until the next stop or call_completed.
-     */
-    public void resume(String command) {
-        // Let every earlier "_mcp" be read by the current stop, or it would look like a new silent stop.
-        try {
-            wakeUp.get();
-        } catch (InterruptedException | ExecutionException e) {
-            log.warn("Waiting for the previous resume failed", e);
-        }
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-        while (wakeUpsHandled.get() < wakeUpsSent.get() && System.nanoTime() < deadline) {
-            Thread.onSpinWait();
-        }
-        wakeUpsHandled.set(wakeUpsSent.get()); // a line buffered by a loop that has since ended is lost
-        debugIdle = false;
-        reportSilentStop = true;
-        injectCommand(command);
-        wakeUp = executor.submit(() -> {
-            // The "_mcp" must be read by the loop of the *next* stop, so wait until this command was consumed.
-            try {
-                while (commandIn.available() > 0) {
-                    TimeUnit.MILLISECONDS.sleep(5);
-                }
-            } catch (IOException | InterruptedException e) {
-                return;
-            }
-            wakeDebugger();
-        });
+    private volatile int stopCount; // written by the debugger thread only
+
+    /** Tells one stop from the next. */
+    int getStopCount() {
+        return stopCount;
     }
 
-    // LOCAL UB-09: step_until_mnemonic stops without any event. If emulation is stopped after a resume
-    // and nothing reported it, report it here.
-    private volatile boolean reportSilentStop;
-    private final AtomicLong wakeUpsSent = new AtomicLong();
-    private final AtomicLong wakeUpsHandled = new AtomicLong();
-    private volatile Future<?> wakeUp = CompletableFuture.completedFuture(null);
+    private final Object commandLock = new Object();
+    private long wakeUpsSent;
+    private long wakeUpsHandled; // debugger thread only
+    // LOCAL UB-09: step_until_mnemonic stops without any event. If the wake-up sent after a resume finds
+    // emulation stopped and nothing reported it, report it here.
+    private boolean reportSilentStop; // debugger thread only
+    private long silentStopAfter;
+
+    /**
+     * Resume emulation. Call it from an operation, while paused: tools are refused from here on, until the
+     * next stop or call_completed, so no other client can resume the same stop again.
+     */
+    void resume(String command) {
+        debugIdle = false;
+        synchronized (commandLock) { // wake-ups sent before the command are still read by the current stop
+            reportSilentStop = true;
+            silentStopAfter = wakeUpsSent;
+            injectCommand(command);
+            wakeDebugger();
+        }
+    }
 
     private void wakeDebugger() {
-        wakeUpsSent.incrementAndGet();
-        injectCommand("_mcp");
+        synchronized (commandLock) {
+            wakeUpsSent++;
+            injectCommand("_mcp");
+        }
     }
 
     private void reportSilentStop() {
+        wakeUpsHandled++;
         if (!mcpTools.isRunning()) {
             debugIdle = true; // LOCAL UB-07: a resume that arrived after the call had ended left this false
         }
-        if (!reportSilentStop) {
+        if (!reportSilentStop || wakeUpsHandled <= silentStopAfter) {
             return;
         }
         reportSilentStop = false;
@@ -235,7 +229,6 @@ public class McpServer {
     /** Runs every queued operation. Re-entered from the debugger loop while an operation is paused. */
     public void executePendingOperation() {
         reportSilentStop();
-        wakeUpsHandled.incrementAndGet(); // after the line above: resume() arms it once we are level
         Operation operation;
         while ((operation = operations.poll()) != null) {
             Operation outer = activeOperation;
@@ -290,24 +283,33 @@ public class McpServer {
                     mcpTools.stopEmulation();
                 }
             }
-            if (isPaused()) {
-                resume("stop");
-            } else if (System.nanoTime() - lastRunning > TimeUnit.MILLISECONDS.toNanos(300)) {
+            if (!stopIfPaused(call) && System.nanoTime() - lastRunning > TimeUnit.MILLISECONDS.toNanos(300)) {
                 mcpTools.abortWait();
             }
         }
         return McpTools.errorResult("The call did not stop. The Dynarmic backend cannot interrupt looping native code; restart the server.");
     }
 
-    /** Only a debugger loop runs queued operations, so one that runs during a call proves that the call is paused. */
-    private boolean isPaused() {
-        Operation ping = new Operation(() -> mcpTools.isRunning() ? McpTools.textResult("") : McpTools.errorResult(""));
-        operations.add(ping);
+    /**
+     * Only a debugger loop runs queued operations, so one that runs during a call proves that the call is paused.
+     * Resuming from inside it means that the "stop" cannot reach a later call.
+     */
+    private boolean stopIfPaused(Operation call) {
+        Operation stop = new Operation(() -> {
+            if (outermostOperation != call || !mcpTools.isRunning()) {
+                return McpTools.errorResult("");
+            }
+            if (debugIdle) { // otherwise it has already been resumed
+                resume("stop");
+            }
+            return McpTools.textResult("");
+        });
+        operations.add(stop);
         wakeDebugger();
         try {
-            return !ping.reply.get(100, TimeUnit.MILLISECONDS).containsKey("isError");
+            return !stop.reply.get(100, TimeUnit.MILLISECONDS).containsKey("isError");
         } catch (TimeoutException e) {
-            operations.remove(ping);
+            operations.remove(stop);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (ExecutionException ignored) {
@@ -333,16 +335,17 @@ public class McpServer {
             droppedEvents.incrementAndGet();
             return;
         }
-        if ("breakpoint_hit".equals(event.getString("event"))) {
-            debugIdle = true;
-            Operation paused = activeOperation;
-            if (paused != null) {
-                paused.detach(McpTools.textResult("PAUSED at " + event.getString("pc") +
-                        " before returning. Inspect state, then continue_execution; the result will arrive as a call_completed event via poll_events."));
-            }
+        Operation paused = "breakpoint_hit".equals(event.getString("event")) ? activeOperation : null;
+        if (paused == null) {
+            eventQueue.add(event);
+            return;
         }
-        if (!eventQueue.offer(event)) {
-            throw new IllegalStateException();
+        synchronized (paused) {
+            eventQueue.add(event); // before the reply, or a client that polls at once would miss it
+            stopCount++;
+            debugIdle = true;
+            paused.detach(McpTools.textResult("PAUSED at " + event.getString("pc") +
+                    " before returning. Inspect state, then continue_execution; the result will arrive as a call_completed event via poll_events."));
         }
     }
 
@@ -350,17 +353,13 @@ public class McpServer {
         return eventQueue.size();
     }
 
-    public List<JSONObject> pollEvents(long timeoutMs) {
+    public List<JSONObject> pollEvents(long timeoutMs, int maxEvents) {
         List<JSONObject> events = new ArrayList<>();
-        eventQueue.drainTo(events);
-        if (!events.isEmpty() || timeoutMs <= 0) {
-            return events;
-        }
         try {
-            JSONObject first = eventQueue.poll(timeoutMs, TimeUnit.MILLISECONDS);
+            JSONObject first = eventQueue.poll(Math.max(0, timeoutMs), TimeUnit.MILLISECONDS);
             if (first != null) {
                 events.add(first);
-                eventQueue.drainTo(events);
+                eventQueue.drainTo(events, maxEvents - 1);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -607,6 +606,9 @@ public class McpServer {
     }
 
     private JSONObject handleToolsCall(JSONObject params) {
+        if (params == null || params.getString("name") == null) {
+            throw new IllegalArgumentException("tools/call needs params with a tool name");
+        }
         String name = params.getString("name");
         JSONObject arguments = params.getJSONObject("arguments");
         if (arguments == null) {
@@ -644,8 +646,9 @@ public class McpServer {
         exchange.close();
     }
 
-    public void setCallExtension(String help, Function<String, Object> args, LongFunction<String> result) {
-        mcpTools.setCallExtension(help, args, result);
+    /** LOCAL EXTENSION, see {@link McpTools#setCallExtension}. */
+    public void setCallExtension(String help, Consumer<List<Long>> beforeCall, Function<String, Object> args, LongFunction<String> result) {
+        mcpTools.setCallExtension(help, beforeCall, args, result);
     }
 
     public void setDebugIdle(boolean idle) {

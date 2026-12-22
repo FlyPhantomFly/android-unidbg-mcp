@@ -31,7 +31,7 @@ Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUS
 | "Nothing is paused at a breakpoint" | The call already finished. Set a breakpoint and call again. |
 | "not in debug idle state" | Emulation is running. `poll_events` first. |
 | Dynarmic warns that code may already have run | Restart the slot and patch before the first call. `JNI_OnLoad` has already run. |
-| Tracing a wide range | Every instruction is an event. Trace one function; the trace ends with the call. Beyond 10,000 unpolled events, later ones are dropped and counted. |
+| Tracing a wide range | Every instruction is an event. Trace one function; the trace ends with the call. Beyond 10,000 unpolled events, later ones are dropped and counted. A poll returns 200 events (`max_events`) and says how many are waiting; poll on until `call_completed`. |
 | `Call FAILED` | The native code crashed or needed a Java method unidbg lacks. The slot journal names it. |
 | `read_memory` over 1 MiB is refused | Read in chunks. |
 
@@ -41,7 +41,7 @@ Every element of `args` is a string, and bare numbers are **hex**: `"10"` is 16.
 `"s:text"` is a C string, `"b:48656c"` is bytes, `"null"` is NULL.
 
 For an output buffer: `allocate_memory` → pass its address → `read_memory` → `free_memory`.
-JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass `JNIEnv*`, a class, a string and a byte array. Returned objects are described after the handle.
+JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass `JNIEnv*`, a class, a string and a byte array. Returned objects are described after the handle. A handle is valid only in the next call: pass it there again or it is freed.
 32-bit targets: an odd code address means Thumb, and a `jlong` / `long long` argument is `"l:0x..."`.
 
 ## Reporting

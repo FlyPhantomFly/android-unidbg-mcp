@@ -130,7 +130,7 @@ modify registers and stack — see the operational notes below.
 | Tool | Parameters | Description |
 |---|---|---|
 | `check_connection` | — | Emulator status: architecture, backend, mode, state, module count. **Call first.** |
-| `poll_events` | `timeout_ms` (default 10000, 0 = no wait) | Poll runtime events: `breakpoint_hit`, `call_completed`, `trace_code`/`trace_read`/`trace_write`. **Call after every execution tool.** |
+| `poll_events` | `timeout_ms` (default 10000, 0 = no wait), `max_events` (default 200) | Poll runtime events: `breakpoint_hit`, `call_completed`, `trace_code`/`trace_read`/`trace_write`. **Call after every execution tool.** |
 | `get_threads` | — | List all threads/tasks with IDs and status |
 
 ### Modules & symbols
@@ -186,7 +186,7 @@ Requires `isRunning=false`. Arguments passed as an array of strings:
 | `"b:48656c6c6f"` | Byte array (hex-encoded), auto-allocated |
 | `"l:0x1234"` | 64-bit integer (`long long`, `jlong`) on a 32-bit target, where plain numbers must fit 32 bits |
 | `"env"` | `JNIEnv*` |
-| `"jclass:com/example/Foo"`, `"js:text"`, `"jb:48656c6c6f"` | JNI handle of a class, string or byte array |
+| `"jclass:com/example/Foo"`, `"js:text"`, `"jb:48656c6c6f"` | JNI handle of a class, string or byte array. JNI objects are freed when the next call starts, unless a handle is passed to it |
 | `"null"` | NULL pointer |
 
 | Tool | Parameters | Description |
@@ -309,7 +309,7 @@ Measured on 2026-12-21 at pin `30911d7e`. Check a build with
 | Dynarmic: patching code that has already run | The old code keeps running; the tool prints a warning |
 | Dynarmic: native code using a bad address, e.g. `strlen(NULL)` | Can abort the JVM |
 | Dynarmic: looping native code | Cannot be interrupted by `stop_execution`; restart the slot |
-| Tracing a wide range | At most 10,000 trace events are kept between polls; later ones are counted and dropped |
+| Tracing a wide range | At most 10,000 trace events are kept between polls; later ones are counted and dropped. A poll returns `max_events` (200) and says how many are waiting |
 | No authentication | Only local programs can connect, but any of them can |
 | JNI | Java methods outside unidbg's `AbstractJni` are not implemented: a call that needs one reports `Call FAILED`, and if `JNI_OnLoad` needs one the server starts with a warning |
 | 32-bit | An odd address means Thumb in `disassemble`, `assemble` and `patch`; results show `r1` for 64-bit values |
