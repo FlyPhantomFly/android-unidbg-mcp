@@ -56,8 +56,7 @@ OpenCode session
   - the multi-slot systemd deployment and the OpenCode integration guide
 - The vendored MCP sources (`src/main/java/com/github/unidbg/mcp/`) started as
   upstream's at commit `30911d7e` and now carry local bug fixes, marked
-  `LOCAL UB-nn`. [docs/UPSTREAM-BUGS.md](docs/UPSTREAM-BUGS.md) records each bug
-  for upstream PRs. They replace the artifact copies at build time (see the
+  `LOCAL UB-nn` in the code and meant for upstream PRs. They replace the artifact copies at build time (see the
   shade filter in `pom.xml`).
 - Pinned upstream delta (what `30911d7e` picks up over the old `e0d88a9`
   pin — six commits, all emulator-side fixes, no MCP-layer or tool changes):
@@ -73,9 +72,10 @@ OpenCode session
   - LogCat guest paths are contained under the emulator rootDir (#795)
   - ELF modules without `DT_SYMTAB` (packed/obfuscated SOs) use an empty
     symbol locator for relocations instead of failing to load (#793)
-- Upstream master has one more commit since the pin as of 2026-12-21
-  (`5d875ee0`, a fix to the iOS `gpb.js` asset). The Android build does not
-  include `unidbg-ios`, so the pin does not need to move for it.
+- Since the pin, upstream master has gained an iOS-only asset fix (`5d875ee0`)
+  and, on 2026-12-22, the loopback-only MCP server fix from this repo
+  ([zhkl0228/unidbg#803](https://github.com/zhkl0228/unidbg/pull/803)). Both are
+  irrelevant to or already in this build, so the pin does not need to move yet.
 
 ---
 
@@ -98,7 +98,6 @@ slots/slot-1.conf, slots/slot-2.conf   Per-slot config: port + target library pa
 .opencode/skills/                      Agent skills: unidbg-emulation (using the tools),
                                        unidbg-slot-ops (deployment), code review + probe
 .claude/skills/                        Symlinks to the same skills for Claude Code
-docs/UPSTREAM-BUGS.md                  Upstream bugs, local fixes and PR plan
 docs/unidbg-mcp-setup.md               Full annotated walkthrough of the original
                                        `~/unidbg` overlay deployment (historical paths)
 LICENSE                                Apache-2.0, inherited from vendored upstream code
@@ -302,7 +301,7 @@ Measured on 2026-12-21 at pin `30911d7e`. Check a build with
 |---|---|
 | Dynarmic: breakpoints | Refused with an error |
 | Dynarmic: patching code that has already run | The old code keeps running; the tool prints a warning |
-| Dynarmic: native code jumping to a bad address | Can abort the JVM |
+| Dynarmic: native code using a bad address, e.g. `strlen(NULL)` | Can abort the JVM |
 | A native function that never returns | Blocks the slot until restart; there is no cancel |
 | Tracing a wide range | Events are not limited, so a long trace can exhaust memory |
 | No authentication | Only local programs can connect, but any of them can |
@@ -499,6 +498,6 @@ local fixes: without it you get upstream's MCP server and its bugs.
 - Emulator core and the `com.github.unidbg.mcp` MCP server layer:
   [zhkl0228/unidbg](https://github.com/zhkl0228/unidbg), Apache-2.0 (see
   `LICENSE`). The vendored sources here are based on commit
-  `30911d7e` and modified; see `docs/UPSTREAM-BUGS.md`.
+  `30911d7e` and modified; changes are marked `LOCAL UB-nn`.
 - Parameterized runner, standalone build/deployment, multi-slot systemd
   setup, and documentation: this project.

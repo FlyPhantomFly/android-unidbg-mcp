@@ -44,7 +44,7 @@ JitPack pin:  <pom URL>                                RESOLVES/404
 ## Vendored-source identity
 
 - `diff -r` result against the pinned commit
-- Each hunk matched to a `docs/UPSTREAM-BUGS.md` entry; entries upstream has since fixed
+- Each hunk matched to a `LOCAL UB-nn` marker and its local `docs/UPSTREAM-BUGS.md` entry; entries upstream has since fixed
 
 ## Findings
 

@@ -13,7 +13,7 @@ Work top to bottom; skip a section only by recording why. Each check names the f
 
 ## Vendored layer
 
-- [ ] `diff -r` against `unidbg-api/src/main/java/com/github/unidbg/mcp` at the **pinned** commit shows only hunks recorded in `docs/UPSTREAM-BUGS.md`.
+- [ ] `diff -r` against `unidbg-api/src/main/java/com/github/unidbg/mcp` at the **pinned** commit shows only hunks recorded in the local-only `docs/UPSTREAM-BUGS.md`.
 - [ ] New divergence has a `LOCAL UB-nn` marker, an entry in `docs/UPSTREAM-BUGS.md` and a probe case, and the shade filter still works.
 - [ ] Vendored sources compile at the pinned unidbg API level (the build covers this, but check for new upstream `mcp` files this repo has not copied — upstream adding a file is a drift the build may not expose).
 

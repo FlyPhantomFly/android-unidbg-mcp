@@ -10,3 +10,6 @@ mcp-playbook.md
 
 # review reports (local-only)
 reports/
+
+# upstream bug record (local-only)
+docs/UPSTREAM-BUGS.md

@@ -40,7 +40,7 @@ ss -tnH state close-wait 'sport = :9239' | wc -l     # leaked SSE clients
 
 1. List the commits: `git -C ~/github/unidbg log --oneline <old>..origin/master`. iOS-only or CI-only changes need no bump.
 2. Check that the JitPack POMs resolve for `unidbg-api`, `unidbg-android`, `unidbg-dynarmic` and `unidbg-unicorn2`.
-3. Set `unidbg.version` in `pom.xml`, merge upstream changes to `com/github/unidbg/mcp` between the two commits into the local copy, and match the explicit dependency versions. Do **not** overwrite the local copy: it carries the fixes listed in `docs/UPSTREAM-BUGS.md`. For each bug upstream has fixed, drop the local fix and update that file.
+3. Set `unidbg.version` in `pom.xml`, merge upstream changes to `com/github/unidbg/mcp` between the two commits into the local copy, and match the explicit dependency versions. Do **not** overwrite the local copy: it carries fixes marked `LOCAL UB-nn` (details in the local-only `docs/UPSTREAM-BUGS.md`, if present). For each bug upstream has fixed, drop the local fix and update that file.
 4. A standalone slot runs from `target/unidbg-mcp.jar`, so build in a separate copy, or restart the slot right after building. Build from clean (`./mvnw -B clean package`); without `clean`, shade repackages the previous fat jar.
 5. Run `.opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py target/unidbg-mcp.jar <lib>` with each `--backend`. Every case must print `OK`.
 6. Update every mention of the old sha: `grep -rn <old> README.md pom.xml .opencode`.
