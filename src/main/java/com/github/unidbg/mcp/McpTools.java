@@ -22,6 +22,7 @@ import com.github.unidbg.thread.Task;
 import com.github.unidbg.unwind.Frame;
 import com.github.unidbg.unwind.Unwinder;
 import com.github.zhkl0228.demumble.DemanglerFactory;
+import com.github.unidbg.arm.AbstractARMDebugger;
 import com.github.zhkl0228.demumble.GccDemangler;
 import keystone.Keystone;
 import keystone.KeystoneArchitecture;
@@ -33,6 +34,7 @@ import unicorn.Arm64Const;
 import unicorn.ArmConst;
 import unicorn.UnicornConst;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -227,6 +229,10 @@ public class McpTools {
         if (server.isDebugIdle() && emulator.isRunning()) {
             return null;
         }
+        return nothingPaused();
+    }
+
+    private static JSONObject nothingPaused() {
         return errorResult("Nothing is paused at a breakpoint. Set a breakpoint, then call_function/call_symbol.");
     }
 
@@ -313,6 +319,7 @@ public class McpTools {
 
     private JSONObject resume(String command, String message) {
         JSONObject result = server.runOnDebuggerThread(() -> {
+            if (!emulator.isRunning()) return nothingPaused(); // the call ended while this was queued
             prepareResume();
             return textResult(message);
         });
@@ -431,12 +438,17 @@ public class McpTools {
 
     private static final int MAX_READ_SIZE = 0x100000;
 
+    /** LOCAL UB-08: huge reads crash the JVM in native code. */
+    private static JSONObject checkReadSize(String name, int count, int elementSize) {
+        int max = MAX_READ_SIZE / elementSize;
+        return count > 0 && count <= max ? null : errorResult(name + " must be between 1 and " + max);
+    }
+
     private JSONObject readMemory(JSONObject args) {
         long address = parseAddress(args.getString("address"));
         int size = args.containsKey("size") ? args.getIntValue("size") : 0x70;
-        if (size <= 0 || size > MAX_READ_SIZE) { // LOCAL UB-08: huge reads crash the JVM in native code
-            return errorResult("size must be between 1 and " + MAX_READ_SIZE);
-        }
+        JSONObject sizeError = checkReadSize("size", size, 1);
+        if (sizeError != null) return sizeError;
         try {
             byte[] data = emulator.getBackend().mem_read(address, size);
             return textResult(hexDump(data, address));
@@ -585,7 +597,11 @@ public class McpTools {
             }
             ranges.add(new long[]{module.base, module.base + module.size});
         } else if (startStr != null && endStr != null) {
-            ranges.add(new long[]{parseAddress(startStr), parseAddress(endStr)});
+            long start = parseAddress(startStr), end = parseAddress(endStr);
+            if (end - start <= 0 || end - start > 0x100000000L) { // LOCAL UB-08: a wider range keeps the server busy for hours
+                return errorResult("end must be above start, by at most 4 GiB");
+            }
+            ranges.add(new long[]{start, end});
         } else {
             for (MemoryMap map : emulator.getMemory().getMemoryMap()) {
                 if ((map.prot & 1) != 0) {
@@ -742,6 +758,8 @@ public class McpTools {
     private JSONObject disassemble(JSONObject args) {
         long address = parseAddress(args.getString("address"));
         int count = args.containsKey("count") ? args.getIntValue("count") : 10;
+        JSONObject sizeError = checkReadSize("count", count, 4);
+        if (sizeError != null) return sizeError;
         try {
             int size = count * 4;
             byte[] code = emulator.getBackend().mem_read(address, size);
@@ -986,6 +1004,7 @@ public class McpTools {
         // LOCAL UB-10: the debugger's "n" always breaks at the next address, so it runs away on a taken branch.
         boolean[] call = new boolean[1];
         JSONObject result = server.runOnDebuggerThread(() -> {
+            if (!emulator.isRunning()) return nothingPaused();
             long pc = readPc();
             boolean thumb = emulator.is32Bit() && ARM.isThumb(emulator.getBackend());
             Instruction insn = emulator.disassemble(pc, emulator.getBackend().mem_read(pc, 4), thumb, 1)[0];
@@ -1010,6 +1029,7 @@ public class McpTools {
     private JSONObject step(int count) {
         int[] steps = {count};
         JSONObject result = server.runOnDebuggerThread(() -> {
+            if (!emulator.isRunning()) return nothingPaused();
             if (prepareResume()) {
                 steps[0]++;
             }
@@ -1027,6 +1047,7 @@ public class McpTools {
         JSONObject result = server.runOnDebuggerThread(() -> {
             JSONObject unsupported = requireBreakpointSupport();
             if (unsupported != null) return unsupported;
+            if (!emulator.isRunning()) return nothingPaused();
             long lr = emulator.getBackend().reg_read(emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_LR : ArmConst.UC_ARM_REG_LR).longValue();
             if (emulator.is32Bit()) {
                 lr &= 0xffffffffL;
@@ -1350,6 +1371,8 @@ public class McpTools {
     private JSONObject readString(JSONObject args) {
         long address = parseAddress(args.getString("address"));
         int maxLength = args.containsKey("max_length") ? args.getIntValue("max_length") : 256;
+        JSONObject sizeError = checkReadSize("max_length", maxLength, 1);
+        if (sizeError != null) return sizeError;
         try {
             byte[] data = emulator.getBackend().mem_read(address, maxLength);
             int len = 0;
@@ -1468,6 +1491,8 @@ public class McpTools {
             default: return errorResult("Unsupported type: " + type + ". Supported: int8, uint8, int16, uint16, int32, uint32, int64, uint64, float, double, pointer");
         }
 
+        JSONObject sizeError = checkReadSize("count", count, elemSize);
+        if (sizeError != null) return sizeError;
         try {
             byte[] data = emulator.getBackend().mem_read(address, (long) elemSize * count);
             java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN);
@@ -1566,6 +1591,9 @@ public class McpTools {
         StringBuilder sb = new StringBuilder();
 
         int previewSize = args.containsKey("preview_size") ? args.getIntValue("preview_size") : 64;
+        if (previewSize > MAX_READ_SIZE) { // LOCAL UB-08
+            return errorResult("preview_size must be at most " + MAX_READ_SIZE);
+        }
 
         try {
             Number result = Module.emulateFunction(emulator, address, funcArgs);
@@ -1607,6 +1635,28 @@ public class McpTools {
             return errorResult(sb.toString());
         } finally {
             stopTraces();
+            clearPendingStops();
+        }
+    }
+
+    /**
+     * LOCAL UB-09: a step_until_mnemonic or next_block that the call never reached stays armed and would
+     * stop the next call. The debugger has no API to disarm them.
+     */
+    private void clearPendingStops() {
+        try {
+            Field mnemonic = AbstractARMDebugger.class.getDeclaredField("breakMnemonic");
+            Field nextBlock = AbstractARMDebugger.class.getDeclaredField("breakNextBlock");
+            mnemonic.setAccessible(true);
+            nextBlock.setAccessible(true);
+            Object debugger = emulator.attach();
+            if (mnemonic.get(debugger) != null) {
+                mnemonic.set(debugger, null);
+                emulator.getBackend().setFastDebug(true);
+            }
+            nextBlock.setBoolean(debugger, false);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
         }
     }
 
@@ -1792,6 +1842,11 @@ public class McpTools {
         try {
             MemoryBlock block = emulator.getMemory().malloc(size, runtime);
             UnidbgPointer pointer = block.getPointer();
+            try { // LOCAL UB-08: a failed malloc returns an unusable address instead of an error
+                emulator.getBackend().mem_read(pointer.peer + size - 1, 1);
+            } catch (Exception e) {
+                return errorResult("Failed to allocate " + size + " bytes");
+            }
             allocatedBlocks.put(pointer.peer, new Allocation(block, runtime, size));
             if (initData != null) {
                 pointer.write(0, initData, 0, initData.length);

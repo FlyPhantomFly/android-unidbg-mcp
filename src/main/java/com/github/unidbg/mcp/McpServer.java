@@ -215,6 +215,9 @@ public class McpServer {
     }
 
     private void reportSilentStop() {
+        if (!mcpTools.isRunning()) {
+            debugIdle = true; // LOCAL UB-07: a resume that arrived after the call had ended left this false
+        }
         if (!reportSilentStop) {
             return;
         }
@@ -246,10 +249,12 @@ public class McpServer {
             boolean detached;
             synchronized (operation) {
                 detached = operation.detached;
+                if (outer == null) {
+                    debugIdle = true;
+                }
                 operation.reply.complete(result);
             }
             if (detached) {
-                debugIdle = true;
                 JSONObject event = new JSONObject(true);
                 event.put("event", "call_completed");
                 event.put("result", result);

@@ -189,8 +189,62 @@ def web_origin(s):
 
 
 def bad_input(s):
-    s.tool("read_memory", address="0x12000000", size=2147483647)
-    return "0x2a" in (s.atol() or ""), "survives an oversized read_memory"
+    big = 2147483647
+    text = re.search(r"0x\w+", s.tool("allocate_memory", size=16, data="616200"))[0]
+    r = [s.tool("read_memory", address=text, size=big), s.tool("read_string", address=text, max_length=big),
+         s.tool("read_typed", address=text, type="int8", count=big), s.tool("disassemble", address=text, count=big),
+         s.tool("call_symbol", module_name="libc.so", symbol_name="strchr", args=[text, "0x61"], preview_size=big)]
+    ok = all("must be" in (x or "") for x in r)
+    return ok and "0x2a" in (s.atol() or ""), f"oversized reads refused={ok}, exit code {s.p.poll()}"
+
+
+def failed_malloc(s):
+    r = s.tool("allocate_memory", size=2147483647) or ""
+    listed = s.tool("list_allocations") or ""
+    return "Failed" in r and "No active" in listed and "0x2a" in (s.atol() or ""), f"{r!r}, then {listed[:40]!r}"
+
+
+def wide_search(s):
+    wide = s.tool("search_memory", pattern="7f454c46", start="0x12000000", end="0x7fffffff0000") or ""
+    r = s.tool("search_memory", 25, pattern="7f454c46", start="0x0", end="0x100000000") or ""
+    sp = int(re.search(r"SP=0x(\w+)", s.tool("get_registers"))[1], 16)
+    s.tool("write_memory", address=hex(sp - 64), hex_bytes="c0dec0de11223344")
+    stack = s.tool("search_memory", pattern="c0dec0de11223344", start=hex(sp - 4096), end=hex(sp)) or ""
+    return "at most" in wide and "Found" in r and "Found" in stack, f"huge range -> {wide[:20]!r}, 4 GiB -> {r[:20]!r}, stack range -> {stack[:20]!r}"
+
+
+def leftover_stop(s):
+    """A stop condition the call never reaches must not stop the next call."""
+    if s.dynarmic:
+        return True, "not applicable on Dynarmic"
+    got = []
+    # atoi's last block (+20 ldp, +24 ret) has neither an "ands" nor a next block; strlen has both
+    for tool, args in (("step_until_mnemonic", {"mnemonic": "ands"}), ("next_block", {})):
+        s.tool("add_breakpoint", address=hex(s.sym("atoi") + 20), temporary=True)
+        s.tool("call_symbol", module_name="libc.so", symbol_name="atoi", args=["s:42"])
+        s.tool("poll_events", timeout_ms=2000)
+        s.tool(tool, **args)
+        done = "0x2a" in s.drain()
+        got.append((done, s.tool("call_symbol", 5, module_name="libc.so", symbol_name="strlen", args=["s:hello"])))
+    return all(d and "ret=0x5" in (r or "") for d, r in got), f"finished, next call: {got}"
+
+
+def late_resume(s):
+    """A resume sent by another client while a call is running must not block the server afterwards."""
+    at = s.sym("getpid")
+    for off, ins in ((0, "subs x0, x0, #1"), (4, f"b.ne #{hex(at)}"), (8, "ret")):
+        s.tool("patch", address=hex(at + off), assembly=ins)
+    with ThreadPoolExecutor(1) as pool:
+        start = time.time()
+        slow = pool.submit(s.tool, "call_function", 40, address=hex(at), args=["0x20000000" if s.dynarmic else "0x8000000"])
+        time.sleep(0.3)
+        running = not slow.done()
+        r = s.tool("continue_execution", 40) or ""
+        slow.result()
+        took = time.time() - start
+    time.sleep(0.5)
+    after = s.atol() or ""
+    return running and "Nothing is paused" in r and "0x2a" in after, f"call took {took:.1f}s, resume -> {r[:20]!r}, then {after!r}"
 
 
 def null_call(s):
@@ -227,7 +281,8 @@ def main():
     a = ap.parse_args()
     a.jar, a.lib = os.path.abspath(a.jar), os.path.abspath(a.lib)
     cases = [catalog, call, loopback_only, web_origin, assemble_address, patch_after_run,
-             breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, sse_leak]
+             breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
+             wide_search, leftover_stop, late_resume, sse_leak]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 
