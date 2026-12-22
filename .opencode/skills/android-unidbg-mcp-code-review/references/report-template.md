@@ -29,7 +29,8 @@ no slot connected, no target library, no network, no JitPack access.
 ```text
 build:        ./mvnw -B -DskipTests package            PASS/FAIL (evidence)
 smoke test:   UNIDBG_PORT=9299 ... timeout 40 java ... PASS/FAIL (loaded/listening lines)
-vendored diff: diff -r ... against <pin>               IDENTICAL/DIFFERS
+behaviour:    scripts/mcp_probe.py <jar> <lib>          OK/DEFECT per case
+vendored diff: diff -r ... against <pin>               ONLY RECORDED/UNRECORDED HUNKS
 JitPack pin:  <pom URL>                                RESOLVES/404
 ```
 
@@ -43,7 +44,7 @@ JitPack pin:  <pom URL>                                RESOLVES/404
 ## Vendored-source identity
 
 - `diff -r` result against the pinned commit
-- Any intentional divergence: what, why, which README claim changed
+- Each hunk matched to a `docs/UPSTREAM-BUGS.md` entry; entries upstream has since fixed
 
 ## Findings
 

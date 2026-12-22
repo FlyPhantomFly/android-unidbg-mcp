@@ -20,17 +20,21 @@ java -jar target/unidbg-mcp.jar        # boots the emulator, serves MCP on http:
 Compared against the source-built deployment: the same target library
 (`libb794.so`) loads at the same base address (`0x12000000`) either way.
 
+> Breakpoints, stepping and tracing need the default **Unicorn2** backend. See
+> [Known limitations](#known-limitations).
+
 The runner also takes an optional library path and port:
 `java -jar target/unidbg-mcp.jar /path/to/lib.so 9241`. CLI arguments take
 precedence over the `UNIDBG_LIB`/`UNIDBG_PORT` environment variables, which in
-turn override the defaults (empty emulator, port 9239).
+turn override the defaults (empty emulator, port 9239). `UNIDBG_BACKEND` selects
+`unicorn2` (default) or `dynarmic`.
 
 ```
 OpenCode session
   └─ npx mcp-remote (stdio ⇄ SSE bridge, spawned per session)
        └─ http://127.0.0.1:9239/sse
             └─ unidbg McpServer (systemd user service `unidbg-mcp@1`, Java 21)
-                 └─ libb794.so @ 0x12000000 (Dynarmic backend)
+                 └─ libb794.so @ 0x12000000
 ```
 
 ---
@@ -50,10 +54,11 @@ OpenCode session
     automatic target-library loading with `JNI_OnLoad`, and the
     queued-tool-call polling loop that makes a persistent service possible
   - the multi-slot systemd deployment and the OpenCode integration guide
-- The vendored MCP sources (`src/main/java/com/github/unidbg/mcp/`) are
-  identical to upstream at commit `30911d7e` and replace the artifact copies
-  at build time (see the shade filter in `pom.xml`), so local MCP changes
-  don't require patching upstream.
+- The vendored MCP sources (`src/main/java/com/github/unidbg/mcp/`) started as
+  upstream's at commit `30911d7e` and now carry local bug fixes, marked
+  `LOCAL UB-nn`. [docs/UPSTREAM-BUGS.md](docs/UPSTREAM-BUGS.md) records each bug
+  for upstream PRs. They replace the artifact copies at build time (see the
+  shade filter in `pom.xml`).
 - Pinned upstream delta (what `30911d7e` picks up over the old `e0d88a9`
   pin — six commits, all emulator-side fixes, no MCP-layer or tool changes):
   - JNI long-array support (`NewLongArray`, `Get/ReleaseLongArrayElements`,
@@ -68,14 +73,9 @@ OpenCode session
   - LogCat guest paths are contained under the emulator rootDir (#795)
   - ELF modules without `DT_SYMTAB` (packed/obfuscated SOs) use an empty
     symbol locator for relocations instead of failing to load (#793)
-- Upstream master has one more commit since the pin as of 2026-12-07
+- Upstream master has one more commit since the pin as of 2026-12-21
   (`5d875ee0`, a fix to the iOS `gpb.js` asset). The Android build does not
   include `unidbg-ios`, so the pin does not need to move for it.
-- That also means there is nothing to PR upstream for the MCP layer itself —
-  it is already there. If you do want to contribute, the runner and the
-  deployment guide are the natural candidates, ideally packaged as a small
-  `unidbg-mcp` module or example; check the open PRs and issues for overlap
-  first.
 
 ---
 
@@ -84,7 +84,7 @@ OpenCode session
 ```
 src/main/java/com/github/unidbg/mcp/   MCP server: McpServer.java (HTTP/SSE + dispatch),
                                        McpTools.java (all 41 tools), McpSession.java,
-                                       MergedInputStream.java   [vendored from upstream]
+                                       MergedInputStream.java   [from upstream, with local fixes]
 src/main/java/McpServer.java           Runner: config resolution, emulator boot, target
                                        .so load, MCP server start, tool-call polling loop
 pom.xml                                Standalone build: JitPack deps pinned to upstream
@@ -95,6 +95,10 @@ systemd/overlay-mode/unidbg-mcp@.service  Alternative unit (mvnw exec:java insid
                                        source checkout — the originally deployed variant)
 systemd/override.conf                  Drop-in pinning Java 21 for the service
 slots/slot-1.conf, slots/slot-2.conf   Per-slot config: port + target library path
+.opencode/skills/                      Agent skills: unidbg-emulation (using the tools),
+                                       unidbg-slot-ops (deployment), code review + probe
+.claude/skills/                        Symlinks to the same skills for Claude Code
+docs/UPSTREAM-BUGS.md                  Upstream bugs, local fixes and PR plan
 docs/unidbg-mcp-setup.md               Full annotated walkthrough of the original
                                        `~/unidbg` overlay deployment (historical paths)
 LICENSE                                Apache-2.0, inherited from vendored upstream code
@@ -112,7 +116,7 @@ dependencies during resolution.
 
 ## Tool catalog (41 tools)
 
-All tools are synchronous wrappers around a shared emulator. Call
+All tools are wrappers around one shared emulator. Call
 `check_connection` first — it reports architecture, backend, state, and module
 count. All addresses are hex strings (`"0x12000000"`); sizes are integers.
 
@@ -127,7 +131,7 @@ modify registers and stack — see the operational notes below.
 | Tool | Parameters | Description |
 |---|---|---|
 | `check_connection` | — | Emulator status: architecture, backend, mode, state, module count. **Call first.** |
-| `poll_events` | `timeout_ms` (default 10000, 0 = no wait) | Poll runtime events: `breakpoint_hit`, `execution_completed`, `trace_code`/`trace_read`/`trace_write`. **Call after every execution tool.** |
+| `poll_events` | `timeout_ms` (default 10000, 0 = no wait) | Poll runtime events: `breakpoint_hit`, `call_completed`, `trace_code`/`trace_read`/`trace_write`. **Call after every execution tool.** |
 | `get_threads` | — | List all threads/tasks with IDs and status |
 
 ### Modules & symbols
@@ -185,11 +189,11 @@ Requires `isRunning=false`. Arguments passed as an array of strings:
 
 | Tool | Parameters | Description |
 |---|---|---|
-| `call_function` | `address`, `args[]`, `preview_size` (default 64 bytes, 0 = off) | Call native function; returns result plus hex preview at returned pointer. Traces set beforehand stay active |
+| `call_function` | `address`, `args[]`, `preview_size` (default 64 bytes, 0 = off) | Call native function; returns the result (or `PAUSED` / `STILL RUNNING`, see below), plus the text at the returned pointer when it is printable. Traces set beforehand stay active |
 | `call_symbol` | `module_name`, `symbol_name`, `args[]`, `preview_size` | Same, resolving the address via module + exported symbol |
 | `continue_execution` | — | Resume from current PC |
 | `step_into` | `count` (default 1) | Execute N instructions then stop |
-| `step_over` | — | Step over the current instruction (skip calls) |
+| `step_over` | — | Step over the current instruction (runs calls to completion) |
 | `step_out` | — | Run until current function returns (breakpoint at LR) |
 | `next_block` | — | Break at next basic-block start. **Unicorn only** |
 | `step_until_mnemonic` | `mnemonic` (`bl`, `ret`, … lowercase) | Break when the mnemonic executes. **Unicorn only** |
@@ -209,7 +213,7 @@ Requires `isRunning=false`. Arguments passed as an array of strings:
 | Tool | Parameters | Description |
 |---|---|---|
 | `trace_code` | `begin`, `end`, `break_on` (optional hex PC to pause on) | Trace instruction execution in range. Events include `regs_read` (before) and `prev_write` (after previous instruction) for data-flow tracking |
-| `trace_read` | `begin`, `end`, `break_on` | Trace memory reads; events via `poll_events`; auto-removed on breakpoint/step/finish |
+| `trace_read` | `begin`, `end`, `break_on` | Trace memory reads; events via `poll_events`; auto-removed when the call finishes |
 | `trace_write` | `begin`, `end`, `break_on` | Trace memory writes; same delivery and cleanup rules |
 
 ### Assembly & patching
@@ -226,8 +230,8 @@ Requires `isRunning=false`. Arguments passed as an array of strings:
 
 ```
 check_connection
-  Android64 ARM64 | DynarmicBackend64 (MINIMAL)
-  unidbg | bp_debug idle=true running=false bp=0 events=0
+  Android64 ARM64 | Unicorn2Backend (FULL)
+  unidbg | custom_tools idle=true running=false bp=0 events=0
   7 modules
 
 list_modules
@@ -254,27 +258,28 @@ find_symbol { module_name: "libc.so", symbol_name: "dlopen" }
   Symbol 'dlopen' not found in libc.so
 ```
 
-A typical workflow: `check_connection` → `list_modules` / `list_exports` →
-`add_breakpoint_by_symbol` → `call_symbol` → `poll_events` (breakpoint hit) →
-`get_registers` / `read_memory` → `step_into` / `step_until_mnemonic` →
-`patch` to modify behavior → `continue_execution`.
+A typical workflow: `check_connection` →
+`list_modules` / `list_exports` → `add_breakpoint_by_symbol` → `call_symbol`
+(replies `PAUSED`) → `get_registers` / `read_memory` → `step_into` /
+`step_until_mnemonic` / `patch` → `continue_execution` → `poll_events` until
+`call_completed`, which carries the return value.
 
 ---
 
 ## Emulator state & execution model
 
-Two state flags govern which tools work:
-
-| State | Meaning | Available tools |
+| State | `check_connection` shows | Available tools |
 |---|---|---|
-| `debug_idle=true` | Paused, debugger ready | Everything |
-| `debug_idle=false`, `isRunning=true` | Emulator executing | Execution tools + `poll_events` only |
-| Breakpoint debug mode | Paused at a breakpoint | Everything |
-| Custom-tool mode (`DebugRunnable`) | Repeatable scripted execution | Set breakpoints/traces **before** the custom tool call, then `poll_events` |
+| Idle | `idle=true running=false` | Everything except continue/step |
+| Paused at a breakpoint | `idle=true running=true` | Everything except `call_*` |
+| Running | `idle=false running=true` | `check_connection`, `poll_events` |
 
-Execution tools (`call_function`, `call_symbol`, `continue_execution`, steps)
-return immediately — **always `poll_events` afterwards** to collect
-`breakpoint_hit` / `execution_completed` / trace events.
+`call_function` / `call_symbol` normally return the function's result. If the
+call hits a breakpoint they return `PAUSED at 0x...`; after 30 s they return
+`STILL RUNNING`. The result then arrives as a `call_completed` event.
+`continue_execution` and the step tools return at once: follow them with
+`poll_events` until `breakpoint_hit` or `call_completed`. One poll may return only
+the first few events, so repeat it when tracing.
 
 ### Backend capability matrix
 
@@ -282,18 +287,31 @@ return immediately — **always `poll_events` afterwards** to collect
 |---|---|
 | Unicorn / Unicorn2 | **FULL** — all tools |
 | Hypervisor (Apple) | **PARTIAL** — limited HW breakpoints, 1 code trace, no `next_block`/`step_until_mnemonic` |
-| Dynarmic / KVM | **MINIMAL** — breakpoints only, no trace/step |
+| Dynarmic / KVM | **MINIMAL** — no trace/step. Dynarmic: no breakpoints either |
 
-The deployed slot 1 uses **Dynarmic**, chosen because it avoids unidbg's native
-`unicorn_java` JNI lookup on Linux x86_64 hosts. Stepping/tracing tools are
-limited there; use breakpoints + `call_*` + `poll_events` as the primary loop.
+Choose with `UNIDBG_BACKEND`: `unicorn2` (default) for debugging, `dynarmic` for
+plain calls. The original Unicorn backend is not offered because its Linux x86_64
+library does not load.
+
+### Known limitations
+
+Measured on 2026-12-21 at pin `30911d7e`. Check a build with
+`.opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py JAR LIB [--backend dynarmic]`.
+
+| Limitation | Effect |
+|---|---|
+| Dynarmic: breakpoints | Refused with an error |
+| Dynarmic: patching code that has already run | The old code keeps running; the tool prints a warning |
+| Dynarmic: native code jumping to a bad address | Can abort the JVM |
+| A native function that never returns | Blocks the slot until restart; there is no cancel |
+| Tracing a wide range | Events are not limited, so a long trace can exhaust memory |
+| No authentication | Only local programs can connect, but any of them can |
+| 64-bit only | 32-bit libraries fail to load, and the systemd unit then restarts forever |
 
 ### Operational notes
 
-- **Issue tool calls sequentially.** The single-slot server services one queued
-  operation at a time; firing several concurrently can cross or drop responses.
-- Execution tools require `isRunning=false` (use after a breakpoint hit, not
-  mid-run).
+- **Issue tool calls sequentially.** The server services one queued operation
+  at a time.
 - Emulator state does **not** survive slot restarts — restarting is the
   mechanism for switching targets.
 - Never run a second instance on the same port (`Address already in use`).
@@ -318,8 +336,8 @@ limited there; use breakpoints + `call_*` + `poll_events` as the primary loop.
 
 ```bash
 cd ~/github/android-unidbg-mcp
-JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./mvnw -B -DskipTests package
-# → target/unidbg-mcp.jar
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./mvnw -B -DskipTests clean package
+# → target/unidbg-mcp.jar   (without `clean`, a rebuild repackages the previous fat jar)
 ```
 
 The first run downloads unidbg from JitPack. The dependency set is pinned to
@@ -364,7 +382,8 @@ UNIDBG_PORT=9240
 UNIDBG_LIB=/home/dragon/targets/libc0ffee.so
 ```
 
-Adjust the library paths; an empty `UNIDBG_LIB=` starts the slot with an empty
+Adjust the library paths, and add `UNIDBG_BACKEND=dynarmic` for the
+call-only backend. An empty `UNIDBG_LIB=` starts the slot with an empty
 emulator.
 
 ### 4. Start
@@ -428,7 +447,8 @@ one never affects the others.
 
 Use this when the MCP has to run against a locally-built unidbg source tree
 (say, `0.9.10-SNAPSHOT` with local patches) instead of the pinned JitPack
-artifacts. This is how the currently deployed slot 1 runs.
+artifacts. Slot 1 ran this way until 2026-12-21. Step 2 is what brings in the
+local fixes: without it you get upstream's MCP server and its bugs.
 
 1. Clone unidbg and build: `git clone https://github.com/zhkl0228/unidbg.git
    ~/github/unidbg && cd ~/github/unidbg && ./mvnw install -DskipTests -Dgpg.skip=true`
@@ -461,18 +481,13 @@ artifacts. This is how the currently deployed slot 1 runs.
 | Check port | `ss -ltnp \| grep 9239` |
 | Clear failed state | `systemctl --user reset-failed unidbg-mcp@N.service` |
 | Verify Java for the service | `systemctl --user show unidbg-mcp@N.service \| grep -i environment` |
-| Rebuild (standalone) | `cd ~/github/android-unidbg-mcp && JAVA_HOME=<jdk21> ./mvnw -B -DskipTests package && systemctl --user restart unidbg-mcp@N.service` |
+| Rebuild (standalone) | `cd ~/github/android-unidbg-mcp && JAVA_HOME=<jdk21> ./mvnw -B -DskipTests clean package && systemctl --user restart unidbg-mcp@N.service` |
 | Rebuild (overlay) | copy updated files into the unidbg checkout, `cd ~/github/unidbg/unidbg-android && ../mvnw test-compile -Dmaven.test.skip=false && systemctl --user restart unidbg-mcp@N.service` |
 | Change slot target | edit `~/.config/unidbg/slot-N.conf`, then restart the slot |
 
-> Current deployment: slot 1 (port 9239, `libb794.so`) runs in overlay mode
-> from `~/github/unidbg/unidbg-android` on the `deployment` branch (upstream
-> master plus one deployment commit). The `0.9.10-SNAPSHOT` module jars in
-> `~/.m2` were built from that checkout, and the deployed unit's
-> `WorkingDirectory` already points at it. The standalone jar built from this
-> repo behaves identically (verified: same load base and size for
-> `libb794.so`); moving a slot over to it is just a matter of installing the
-> unit from `systemd/unidbg-mcp@.service` instead.
+> Current deployment: slot 1 (port 9239, `libb794.so`) runs the standalone jar
+> from this repo on the Unicorn2 backend, since 2026-12-21. Rebuilding replaces
+> the jar under the running service, so restart the slot right after a build.
 >
 > The legacy `~/unidbg` checkout (at `e0d88a9`) is no longer referenced by
 > anything deployed and can be retired.
@@ -483,7 +498,7 @@ artifacts. This is how the currently deployed slot 1 runs.
 
 - Emulator core and the `com.github.unidbg.mcp` MCP server layer:
   [zhkl0228/unidbg](https://github.com/zhkl0228/unidbg), Apache-2.0 (see
-  `LICENSE`). The vendored sources here are unmodified upstream code at
-  commit `30911d7e`.
+  `LICENSE`). The vendored sources here are based on commit
+  `30911d7e` and modified; see `docs/UPSTREAM-BUGS.md`.
 - Parameterized runner, standalone build/deployment, multi-slot systemd
   setup, and documentation: this project.

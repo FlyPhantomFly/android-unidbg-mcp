@@ -1,0 +1,46 @@
+---
+name: unidbg-slot-ops
+description: Operate the unidbg MCP systemd slots. Use when the user wants to start, stop, restart, add or retarget a slot, load a different .so into unidbg, switch between overlay and standalone mode, bump the unidbg pin, or diagnose an unidbg server that is down, hung, crash-looping, refusing connections or returning "timed out". For using the emulator tools themselves, use unidbg-emulation.
+---
+
+# Operating unidbg MCP slots
+
+A slot is `unidbg-mcp@N.service` (systemd user unit) plus `~/.config/unidbg/slot-N.conf` (`UNIDBG_PORT`, `UNIDBG_LIB`, optional `UNIDBG_BACKEND=unicorn2|dynarmic`). **Restarting a slot discards all emulator state.** Unless the user asked for the restart, confirm it first.
+
+## Diagnose (read-only)
+
+```bash
+systemctl --user list-units 'unidbg-mcp@*' --all --no-pager
+systemctl --user cat unidbg-mcp@1.service            # overlay (mvnw exec:java) or standalone (java -jar)
+journalctl --user -u unidbg-mcp@1.service -n 40 --no-pager
+ss -ltnp 'sport = :9239'                             # who listens, and on which address
+ss -tnH state close-wait 'sport = :9239' | wc -l     # leaked SSE clients
+```
+
+| Symptom | Cause | Action |
+|---|---|---|
+| `check_connection` answers, every other tool hangs | A function that never returns; on builds without the local fixes, also a breakpoint or ~820 queued calls | Restart the slot |
+| `CLOSE-WAIT` count keeps growing | A build without the local fixes: disconnected clients are never reaped | Update the slot |
+| Unit restarts every 5 s | `UNIDBG_LIB` missing, or a 32-bit library (`Must be 64-bit`) | Fix the slot config; the unit retries forever |
+| `Address already in use` | A second instance on that port | Find it with `ss -ltnp`; do not kill a process you did not start |
+| ClassNotFound `McpServer` (overlay) | `mvn clean` removed the runner | `../mvnw test-compile -Dmaven.test.skip=false` in `unidbg-android` |
+| Tools missing in the client | The MCP entry is disabled, or the client started first | Enable it and restart the client |
+
+`ss` should show the port on `127.0.0.1` only. `*:PORT` means the slot runs a build without the local fixes, which accepts anyone who can reach it: do not open that port in the firewall.
+
+## Retarget or add a slot
+
+1. `file target.so`: it must be `ELF 64-bit ... ARM aarch64`. Loading it executes `JNI_OnLoad`.
+2. Edit or create `slot-N.conf` with an unused port.
+3. `systemctl --user restart unidbg-mcp@N.service` (or `enable --now` for a new slot).
+4. Check the journal for `loaded <path> at 0x...` and `listening on ...`.
+5. Register a new slot in **both** clients: `~/.config/opencode/opencode.json` and `~/.claude/mcp/<name>.json`, each running `npx -y mcp-remote http://127.0.0.1:PORT/sse`.
+
+## Bump the unidbg pin
+
+1. List the commits: `git -C ~/github/unidbg log --oneline <old>..origin/master`. iOS-only or CI-only changes need no bump.
+2. Check that the JitPack POMs resolve for `unidbg-api`, `unidbg-android`, `unidbg-dynarmic` and `unidbg-unicorn2`.
+3. Set `unidbg.version` in `pom.xml`, merge upstream changes to `com/github/unidbg/mcp` between the two commits into the local copy, and match the explicit dependency versions. Do **not** overwrite the local copy: it carries the fixes listed in `docs/UPSTREAM-BUGS.md`. For each bug upstream has fixed, drop the local fix and update that file.
+4. A standalone slot runs from `target/unidbg-mcp.jar`, so build in a separate copy, or restart the slot right after building. Build from clean (`./mvnw -B clean package`); without `clean`, shade repackages the previous fat jar.
+5. Run `.opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py target/unidbg-mcp.jar <lib>` with each `--backend`. Every case must print `OK`.
+6. Update every mention of the old sha: `grep -rn <old> README.md pom.xml .opencode`.

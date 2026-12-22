@@ -1,6 +1,6 @@
 ---
 name: android-unidbg-mcp-code-review
-description: Code review for android-unidbg-mcp. Use whenever the user asks for a code review, a review before merge or push, a review of the current diff or latest release, a dated review summary, or a check that the unidbg pin, vendored MCP sources, docs, or deployed slots are still current. Inspects the working tree and recent commits, verifies pin currency and vendored-source identity against upstream unidbg, runs the build and the documented smoke test, audits tool-catalog/docs/deployment drift, and writes reports/SUMMARY-YYYY-MM-DD.md with the run date in the filename and title. Read-only unless the user explicitly asks for fixes; commit or push only when explicitly instructed.
+description: Code review for android-unidbg-mcp. Use whenever the user asks for a code review, a review before merge or push, a review of the current diff or latest release, a dated review summary, or a check that the unidbg pin, vendored MCP sources, docs, or deployed slots are still current. Inspects the working tree and recent commits, verifies pin currency and that every difference from upstream is recorded in docs/UPSTREAM-BUGS.md, runs the build and the documented smoke test, audits tool-catalog/docs/deployment drift, and writes reports/SUMMARY-YYYY-MM-DD.md with the run date in the filename and title. Read-only unless the user explicitly asks for fixes; commit or push only when explicitly instructed.
 ---
 
 # android-unidbg-mcp Code Review
@@ -9,12 +9,13 @@ A review judges whether a change is correct, safe, tested, and consistent with t
 
 ## Standing facts about this repo (verify, don't assume)
 
-- **Two layers, two owners.** The MCP protocol layer `com.github.unidbg.mcp` (`McpServer`, `McpTools`, `McpSession`, `MergedInputStream`) is vendored from upstream unidbg, where it is upstream-owned code. It must stay byte-identical to the pinned upstream commit; the shade filter in `pom.xml` strips the artifact's copies so the vendored sources win. This repo's own code is the runner `src/main/java/McpServer.java` (CLI/env config, emulator boot, target load, queued tool-call poll loop) plus the build, systemd deployment and docs.
+- **Two layers, two owners.** The MCP protocol layer `com.github.unidbg.mcp` (`McpServer`, `McpTools`, `McpSession`, `MergedInputStream`) is vendored from upstream unidbg, where it is upstream-owned code. Since 2026-12-21 it **deliberately differs** from upstream: every local change is a bug fix marked `LOCAL UB-nn` and recorded in `docs/UPSTREAM-BUGS.md` for upstream PRs. The shade filter in `pom.xml` strips the artifact's copies. This repo's own code is the runner `src/main/java/McpServer.java` (CLI/env config, emulator boot, target load, queued tool-call poll loop) plus the build, systemd deployment and docs.
 - **Pin.** unidbg arrives from JitPack at commit `${unidbg.version}` (groupId `com.github.zhkl0228.unidbg`). JitPack's generated POMs are invalid, so every transitive dependency is pinned explicitly in `pom.xml`; those versions must match what unidbg declares at the pinned commit, not at some older tag.
 - **41 tools**, implemented in `src/main/java/com/github/unidbg/mcp/McpTools.java`, documented in the README tool catalog.
-- **Deployment.** systemd user template `unidbg-mcp@N.service`, slot configs under `~/.config/unidbg/slot-N.conf`. Slot 1 (port 9239) runs in overlay mode from the `~/github/unidbg` checkout on its local `deployment` branch (upstream master + exactly one deployment commit: runner, unit, slot configs, docs, README rewrite). The standalone fat jar (`target/unidbg-mcp.jar`, Main-Class `McpServer`) is the alternative mode. `master` in that checkout must stay a pristine upstream mirror so pulls fast-forward.
+- **Deployment.** systemd user template `unidbg-mcp@N.service`, slot configs under `~/.config/unidbg/slot-N.conf`. Slot 1 (port 9239) runs the standalone fat jar (`target/unidbg-mcp.jar`, Main-Class `McpServer`) since 2026-12-21; rebuilding replaces the jar under it, so review builds belong in a separate copy of the tree. Overlay mode from the `~/github/unidbg` checkout (local `deployment` branch) is the alternative. `master` in that checkout must stay a pristine upstream mirror so pulls fast-forward.
 - Java 11+ required; the deployed service pins Java 21 (`/usr/lib/jvm/java-21-openjdk-amd64`). Maven wrapper 3.9.9 — no system Maven needed.
-- Local-only and gitignored: `target/`, `dependency-reduced-pom.xml`, `mcp_consideration.md`, `mcp-playbook.md`.
+- **Skills.** Real files live in `.opencode/skills/`; `.claude/skills/` holds relative symlinks to them. Edit only the former, and add a symlink for each new skill.
+- Local-only and gitignored: `reports/`, `target/`, `dependency-reduced-pom.xml`, `mcp_consideration.md`, `mcp-playbook.md`.
 
 ## Workflow
 
@@ -42,7 +43,7 @@ Classify each newer commit: Android-affecting, iOS-only, or CI/docs-only. A pin 
 https://jitpack.io/com/github/zhkl0228/unidbg/unidbg-api/<sha>/unidbg-api-<sha>.pom
 ```
 
-### 3. Vendored-source identity
+### 3. Vendored-source differences
 
 Compare against the **pinned** commit, not whatever the local checkout has checked out:
 
@@ -53,17 +54,25 @@ diff -r src/main/java/com/github/unidbg/mcp \
 git -C ~/github/unidbg archive <pin> unidbg-api/src/main/java/com/github/unidbg/mcp | tar -x -C /tmp/<dir>
 ```
 
-Identical is the contract. Any divergence must be reported with the upstream commit it diverges from and why; if intentional, the README's "vendored identical" claim must change with it.
+The contract is that **every difference is a recorded one**. Match each hunk to a `LOCAL UB-nn` entry in `docs/UPSTREAM-BUGS.md`; an unrecorded difference is a finding. For each entry, also check whether upstream has fixed it since the pin: if so, the local fix should be dropped at the next bump.
 
 ### 4. Build and smoke test
 
 ```bash
-JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./mvnw -B -DskipTests package
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./mvnw -B -DskipTests clean package   # clean: otherwise shade repackages the old fat jar
 UNIDBG_PORT=9299 UNIDBG_LIB=/home/dragon/targets/libb794.so \
   timeout 40 java -jar target/unidbg-mcp.jar
 ```
 
 Expect `[McpServer] loaded ... at 0x12000000 (size 0x17c000)` and `listening on http://localhost:9299/sse`, then a clean shutdown. Use a port no deployed slot uses (9239/9240 are live). If `libb794.so` is missing, use another target library and record that the base/size differ from the documented example. A green compile without the smoke test does not prove the runner boots — never report it as passed.
+
+The smoke test only proves the server boots. Then run the behavioural probe (about a minute, private ports, no slot touched):
+
+```bash
+python3 .opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py target/unidbg-mcp.jar /home/dragon/targets/libb794.so
+```
+
+Run it for both `--backend unicorn2` and `--backend dynarmic`. Every case must print `OK`; a `DEFECT` or `ERROR` is a finding.
 
 ### 5. Catalog, docs, and deployment drift
 

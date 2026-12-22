@@ -1,0 +1,47 @@
+---
+name: unidbg-emulation
+description: Drive the unidbg MCP server to run Android ARM64 native code off-device. Use whenever unidbg tools (check_connection, call_function, call_symbol, add_breakpoint_by_offset, patch, trace_code, poll_events) are available and the user wants to call or emulate a function in a .so, dump or patch emulated memory, replay a device capture, or compare emulation with a device. Also use when an unidbg tool hangs, a breakpoint never fires, or a patch has no effect. For starting, restarting or retargeting a slot, use unidbg-slot-ops.
+---
+
+# Emulating with the unidbg MCP server
+
+Behaviour below was measured on 2026-12-21. A slot running an older build (before 2026-12-21, or an overlay without the local sources) lacks these fixes: there, breakpoints hang the slot and patches to already-run code are silently ignored. If in doubt, ask for the slot to be updated.
+
+## Start
+
+1. `check_connection`: confirm the backend. `Unicorn2Backend (FULL)` supports everything; Dynarmic (`MINIMAL`) supports only calls, memory and patching.
+2. `list_modules`: take the target's base from here. Only offsets carry over between unidbg, IDA and a device.
+3. Work strictly one call at a time.
+
+## Breakpoint loop (Unicorn2)
+
+1. `add_breakpoint_by_offset` (IDA offset) or `add_breakpoint_by_symbol`.
+2. `call_function` / `call_symbol`. It returns the result, or `PAUSED at 0x...` if a breakpoint was hit.
+3. While paused: `get_registers`, `read_memory`, `get_callstack`, `patch`, `trace_code`. `call_*` is refused until the current call finishes.
+4. `continue_execution`, `step_into`, `step_over`, `step_out`, `next_block` or `step_until_mnemonic`.
+5. `poll_events` until `breakpoint_hit` (back to 3) or `call_completed`, which holds the return value. One poll may return only the first few events, so repeat it.
+
+Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUSED` before resuming.
+
+## Traps
+
+| Trap | Do instead |
+|---|---|
+| `STILL RUNNING` after 30 s: the function is slow or endless | Keep polling for `call_completed`. There is no cancel; an endless function needs a slot restart. |
+| "Nothing is paused at a breakpoint" | The call already finished. Set a breakpoint and call again. |
+| "not in debug idle state" | Emulation is running. `poll_events` first. |
+| Dynarmic warns that code may already have run | Restart the slot and patch before the first call. `JNI_OnLoad` has already run. |
+| Tracing a wide range | Every instruction is an event. Trace one function; the trace ends with the call. |
+| `read_memory` over 1 MiB is refused | Read in chunks. |
+
+## Arguments
+
+Every element of `args` is a string, and bare numbers are **hex**: `"10"` is 16.
+`"s:text"` is a C string, `"b:48656c"` is bytes, `"null"` is NULL.
+
+For an output buffer: `allocate_memory` → pass its address → `read_memory` → `free_memory`.
+JNI functions need `JNIEnv*` and object handles, which no tool provides. Call the inner native routine, or write a Java harness.
+
+## Reporting
+
+Quote `lib.so+0xOFFSET`, the library's SHA-256 or build-id, and the backend. Label results *emulated*, never *observed*. If a device capture disagrees, that is a finding. Say when a result depended on a patch, and how you confirmed the patch was live.
