@@ -6,7 +6,7 @@
 
     <groupId>com.github.dragon</groupId>
     <artifactId>unidbg-mcp</artifactId>
-    <version>1.0.0</version>
+    <version>1.1.0</version>
     <packaging>jar</packaging>
 
     <name>unidbg-mcp</name>
@@ -39,6 +39,12 @@
         <dependency>
             <groupId>com.github.zhkl0228.unidbg</groupId>
             <artifactId>unidbg-api</artifactId>
+            <version>${unidbg.version}</version>
+        </dependency>
+        <!-- Unicorn2 backend: the default, supports breakpoints, stepping and tracing -->
+        <dependency>
+            <groupId>com.github.zhkl0228.unidbg</groupId>
+            <artifactId>unidbg-unicorn2</artifactId>
             <version>${unidbg.version}</version>
         </dependency>
         <!-- Dynarmic backend (not a transitive dep of unidbg-android; bundles the native lib) -->
@@ -77,6 +83,12 @@
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
+            <version>2.0.20</version>
+        </dependency>
+        <!-- Not an unidbg pin: without a provider unidbg's warnings are discarded -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-simple</artifactId>
             <version>2.0.20</version>
         </dependency>
         <dependency>
@@ -139,7 +151,7 @@
                                 </filter>
                                 <!-- our vendored com.github.unidbg.mcp sources replace the ones inside unidbg-api -->
                                 <filter>
-                                    <artifact>com.github.zhkl0228:unidbg-api</artifact>
+                                    <artifact>com.github.zhkl0228.unidbg:unidbg-api</artifact>
                                     <excludes>
                                         <exclude>com/github/unidbg/mcp/**</exclude>
                                     </excludes>

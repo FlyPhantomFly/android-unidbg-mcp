@@ -49,7 +49,7 @@ public class MergedInputStream extends InputStream {
                 return keyboard.read();
             }
             try {
-                TimeUnit.MILLISECONDS.sleep(100);
+                TimeUnit.MILLISECONDS.sleep(20);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return -1;
@@ -69,7 +69,7 @@ public class MergedInputStream extends InputStream {
                 return keyboard.read(b, off, Math.min(len, kbAvail));
             }
             try {
-                TimeUnit.MILLISECONDS.sleep(100);
+                TimeUnit.MILLISECONDS.sleep(20);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return -1;

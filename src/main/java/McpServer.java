@@ -1,11 +1,16 @@
 import com.github.unidbg.AndroidEmulator;
+import com.github.unidbg.arm.AbstractARMDebugger;
+import com.github.unidbg.arm.backend.BackendFactory;
 import com.github.unidbg.arm.backend.DynarmicFactory;
+import com.github.unidbg.arm.backend.Unicorn2Factory;
+import com.github.unidbg.debugger.Debugger;
 import com.github.unidbg.linux.android.AndroidEmulatorBuilder;
 import com.github.unidbg.linux.android.AndroidResolver;
 import com.github.unidbg.linux.android.dvm.DalvikModule;
 import com.github.unidbg.linux.android.dvm.VM;
 
 import java.io.File;
+import java.lang.reflect.Field;
 
 public class McpServer {
 
@@ -22,9 +27,18 @@ public class McpServer {
             port = Integer.parseInt(System.getenv().getOrDefault("UNIDBG_PORT", "9239"));
         }
 
+        // UNIDBG_BACKEND: unicorn2 (default; breakpoints, stepping, tracing) or dynarmic (calls only)
+        String backendName = System.getenv().getOrDefault("UNIDBG_BACKEND", "unicorn2");
+        BackendFactory backend;
+        switch (backendName) {
+            case "unicorn2": backend = new Unicorn2Factory(false); break;
+            case "dynarmic": backend = new DynarmicFactory(false); break;
+            default: throw new IllegalArgumentException("UNIDBG_BACKEND must be unicorn2 or dynarmic, not " + backendName);
+        }
+
         // --- Boot emulator ---
         AndroidEmulator emulator = AndroidEmulatorBuilder.for64Bit()
-                .addBackendFactory(new DynarmicFactory(true))
+                .addBackendFactory(backend)
                 .build();
         emulator.getMemory().setLibraryResolver(new AndroidResolver(23));
 
@@ -49,8 +63,15 @@ public class McpServer {
         com.github.unidbg.mcp.McpServer server =
                 new com.github.unidbg.mcp.McpServer(emulator, port);
 
+        // unidbg's debugger only reports breakpoints to its own mcpServer field, which is normally
+        // set by the console "mcp" command. That command silently moves to another port when the
+        // requested one is busy, so set the field directly instead.
+        Debugger debugger = emulator.attach();
+        Field field = AbstractARMDebugger.class.getDeclaredField("mcpServer");
+        field.setAccessible(true);
+        field.set(debugger, server);
+
         server.start();
-        server.setDebugIdle(true);
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             System.out.println("[McpServer] shutting down...");
@@ -60,14 +81,14 @@ public class McpServer {
         System.out.println("[McpServer] listening on http://localhost:" + port + "/sse");
         System.out.println("[McpServer] press Ctrl+C to stop");
 
-        // --- Service queued tool calls forever ---
+        // --- Service tool calls forever from the debugger's command loop ---
         while (true) {
             try {
-                server.executePendingOperation();
+                debugger.run(ignored -> null);
             } catch (Throwable t) {
-                System.err.println("[McpServer] operation error: " + t);
+                System.err.println("[McpServer] debugger loop error: " + t);
+                Thread.sleep(50);
             }
-            Thread.sleep(50);
         }
     }
 }

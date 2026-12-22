@@ -128,18 +128,18 @@ public class McpTools {
         tools.add(toolSchema("next_block", "Break at next basic block start. Unicorn only."));
         tools.add(toolSchema("step_until_mnemonic", "Break when specified mnemonic executes. Unicorn only.",
                 param("mnemonic", "string", "e.g. 'bl', 'ret'. Lowercase.")));
-        tools.add(toolSchema("poll_events", "Poll runtime events (breakpoint_hit, execution_completed, trace_code/read/write). Call after execution tools.",
+        tools.add(toolSchema("poll_events", "Poll runtime events (breakpoint_hit, execution_completed, trace_code/read/write). Also call_completed: the result of a call that paused or timed out.",
                 param("timeout_ms", "integer", "Max ms to wait. Default 10000. 0=no wait.")));
 
-        tools.add(toolSchema("trace_read", "Trace memory reads in address range. Events via poll_events. Auto-removed on bp/step/finish.",
+        tools.add(toolSchema("trace_read", "Trace memory reads in address range. Events via poll_events. Auto-removed when the call finishes.",
                 param("begin", "string", "Hex start address"),
                 param("end", "string", "Hex end address"),
                 param("break_on", "string", "Optional. Hex address to pause on when hit.")));
-        tools.add(toolSchema("trace_write", "Trace memory writes in address range. Events via poll_events. Auto-removed on bp/step/finish.",
+        tools.add(toolSchema("trace_write", "Trace memory writes in address range. Events via poll_events. Auto-removed when the call finishes.",
                 param("begin", "string", "Hex start address"),
                 param("end", "string", "Hex end address"),
                 param("break_on", "string", "Optional. Hex address to pause on when hit.")));
-        tools.add(toolSchema("trace_code", "Trace instruction execution in range. Events include regs_read (before) and prev_write (after previous insn) for data flow tracking.",
+        tools.add(toolSchema("trace_code", "Trace instruction execution in range. Auto-removed when the call finishes. Events include regs_read (before) and prev_write (after previous insn) for data flow tracking.",
                 param("begin", "string", "Hex start address"),
                 param("end", "string", "Hex end address"),
                 param("break_on", "string", "Optional. Hex PC to pause on when reached.")));
@@ -220,6 +220,106 @@ public class McpTools {
             return errorResult("Emulator is not in debug idle state. Tools can only be called when emulator is stopped at a breakpoint.");
         }
         return server.runOnDebuggerThread(() -> dispatchTool(name, args));
+    }
+
+    /** LOCAL UB-07: resume/step commands sent while nothing is paused would sit in the queue. */
+    private JSONObject requirePaused() {
+        if (server.isDebugIdle() && emulator.isRunning()) {
+            return null;
+        }
+        return errorResult("Nothing is paused at a breakpoint. Set a breakpoint, then call_function/call_symbol.");
+    }
+
+    boolean isRunning() {
+        return emulator.isRunning();
+    }
+
+    JSONObject describeStop() {
+        long pc = readPc();
+        JSONObject event = new JSONObject(true);
+        event.put("event", "breakpoint_hit");
+        event.put("pc", "0x" + Long.toHexString(pc));
+        putModuleInfo(event, emulator, pc);
+        return event;
+    }
+
+    private boolean isDynarmic() {
+        return emulator.getBackend().getClass().getSimpleName().contains("Dynarmic");
+    }
+
+    /** LOCAL UB-03: resuming from a breakpoint on Dynarmic hits it again forever. */
+    private JSONObject requireBreakpointSupport() {
+        return isDynarmic() ? errorResult("Breakpoints do not work on the Dynarmic backend. Use the Unicorn2 backend.") : null;
+    }
+
+    /**
+     * LOCAL UB-02: backends keep running code they have already translated, so memory writes, breakpoints
+     * and hooks added later are missed. Drop the translations in [begin, end), and if emulation is paused
+     * also leave the current block on resume. Returns a warning if the backend cannot do that.
+     */
+    private String flushCode(long begin, long end) {
+        boolean executable = false;
+        for (MemoryMap map : emulator.getMemory().getMemoryMap()) {
+            long from = Math.max(begin, map.base);
+            long to = Math.min(end, map.base + map.size);
+            if (from < to && (map.prot & UnicornConst.UC_PROT_EXEC) != 0) {
+                executable = true;
+                emulator.getBackend().removeJitCodeCache(from, to);
+            }
+        }
+        if (!executable) {
+            return "";
+        }
+        if (isDynarmic()) { // removeJitCodeCache does nothing there
+            return "\nWARNING: if this code has already run, Dynarmic keeps executing the old version. Patch before the first call.";
+        }
+        leaveBlockOnResume = emulator.isRunning();
+        return "";
+    }
+
+    private boolean leaveBlockOnResume;
+    private long skipBreakpointOnce = -1;
+
+    /** Breakpoint callback: true means do not stop. */
+    private boolean skipRepeatedHit(Emulator<?> emulator, long address) {
+        boolean skip = address == skipBreakpointOnce;
+        skipBreakpointOnce = -1;
+        return skip;
+    }
+
+    private long readPc() {
+        long pc = emulator.getBackend().reg_read(emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_PC : ArmConst.UC_ARM_REG_PC).longValue();
+        return emulator.is64Bit() ? pc : pc & 0xffffffffL;
+    }
+
+    /**
+     * Runs on the debugger thread just before resuming. Writing PC makes Unicorn leave the current
+     * block, at the price of visiting the current instruction again. Returns true if that happens.
+     */
+    private boolean prepareResume() {
+        skipBreakpointOnce = -1;
+        if (!leaveBlockOnResume) {
+            return false;
+        }
+        leaveBlockOnResume = false;
+        long pc = readPc();
+        boolean thumb = emulator.is32Bit() && ARM.isThumb(emulator.getBackend());
+        emulator.getBackend().reg_write(emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_PC : ArmConst.UC_ARM_REG_PC, thumb ? pc | 1 : pc);
+        if (emulator.attach().getBreakPoints().containsKey(pc)) {
+            skipBreakpointOnce = pc;
+        }
+        return true;
+    }
+
+    private JSONObject resume(String command, String message) {
+        JSONObject result = server.runOnDebuggerThread(() -> {
+            prepareResume();
+            return textResult(message);
+        });
+        if (!result.containsKey("isError")) {
+            server.resume(command);
+        }
+        return result;
     }
 
     private boolean isExecutionTool(String name) {
@@ -329,9 +429,14 @@ public class McpTools {
         return "unknown";
     }
 
+    private static final int MAX_READ_SIZE = 0x100000;
+
     private JSONObject readMemory(JSONObject args) {
         long address = parseAddress(args.getString("address"));
         int size = args.containsKey("size") ? args.getIntValue("size") : 0x70;
+        if (size <= 0 || size > MAX_READ_SIZE) { // LOCAL UB-08: huge reads crash the JVM in native code
+            return errorResult("size must be between 1 and " + MAX_READ_SIZE);
+        }
         try {
             byte[] data = emulator.getBackend().mem_read(address, size);
             return textResult(hexDump(data, address));
@@ -375,7 +480,7 @@ public class McpTools {
         try {
             byte[] data = Hex.decodeHex(hexBytes.toCharArray());
             emulator.getBackend().mem_write(address, data);
-            return textResult("Written " + data.length + " bytes to 0x" + Long.toHexString(address));
+            return textResult("Written " + data.length + " bytes to 0x" + Long.toHexString(address) + flushCode(address, address + data.length));
         } catch (DecoderException e) {
             return errorResult("Invalid hex string: \"" + hexBytes + "\". Expected hex-encoded bytes, e.g. \"48656c6c6f\" for \"Hello\".");
         } catch (Exception e) {
@@ -713,7 +818,8 @@ public class McpTools {
     private JSONObject assemble(JSONObject args) {
         String assembly = args.getString("assembly");
         try (Keystone keystone = createKeystone()) {
-            KeystoneEncoded encoded = keystone.assemble(assembly);
+            // LOCAL UB-04: the address matters for PC-relative instructions
+            KeystoneEncoded encoded = keystone.assemble(assembly, (int) parseAddress(args.getString("address")));
             byte[] code = encoded.getMachineCode();
             return textResult("Machine code: " + Hex.encodeHexString(code) + " (" + code.length + " bytes)");
         } catch (Exception e) {
@@ -725,21 +831,25 @@ public class McpTools {
         long address = parseAddress(args.getString("address"));
         String assembly = args.getString("assembly");
         try (Keystone keystone = createKeystone()) {
-            KeystoneEncoded encoded = keystone.assemble(assembly);
+            // LOCAL UB-04: the address matters for PC-relative instructions
+            KeystoneEncoded encoded = keystone.assemble(assembly, (int) parseAddress(args.getString("address")));
             byte[] code = encoded.getMachineCode();
             emulator.getBackend().mem_write(address, code);
             return textResult("Patched " + code.length + " bytes at 0x" + Long.toHexString(address) +
-                    ": " + Hex.encodeHexString(code));
+                    ": " + Hex.encodeHexString(code) + flushCode(address, address + code.length));
         } catch (Exception e) {
             return errorResult("Patch failed: " + exMsg(e));
         }
     }
 
     private JSONObject addBreakpoint(JSONObject args) {
+        JSONObject unsupported = requireBreakpointSupport();
+        if (unsupported != null) return unsupported;
         long address = parseAddress(args.getString("address"));
         boolean temporary = args.containsKey("temporary") && args.getBooleanValue("temporary");
         try {
-            BreakPoint bp = emulator.attach().addBreakPoint(address);
+            BreakPoint bp = emulator.attach().addBreakPoint(address, this::skipRepeatedHit);
+            flushCode(address, address + 4);
             if (temporary) {
                 bp.setTemporary(true);
             }
@@ -751,6 +861,8 @@ public class McpTools {
     }
 
     private JSONObject addBreakpointBySymbol(JSONObject args) {
+        JSONObject unsupported = requireBreakpointSupport();
+        if (unsupported != null) return unsupported;
         String moduleName = args.getString("module_name");
         String symbolName = args.getString("symbol_name");
         boolean temporary = args.containsKey("temporary") && args.getBooleanValue("temporary");
@@ -760,7 +872,7 @@ public class McpTools {
                 return errorResult("Module not found: " + moduleName);
             }
             Debugger debugger = emulator.attach();
-            BreakPoint bp = debugger.addBreakPoint(module, symbolName);
+            BreakPoint bp = debugger.addBreakPoint(module, symbolName, this::skipRepeatedHit);
             if (bp == null) {
                 return errorResult("Symbol '" + symbolName + "' not found in " + moduleName);
             }
@@ -774,6 +886,7 @@ public class McpTools {
                     break;
                 }
             }
+            flushCode(addr, addr + 4);
             String typeStr = temporary ? "Temporary breakpoint" : "Breakpoint";
             return textResult(typeStr + " added at " + symbolName + " (0x" + Long.toHexString(addr) +
                     ", " + moduleName + "+0x" + Long.toHexString(addr - module.base) + ")");
@@ -783,6 +896,8 @@ public class McpTools {
     }
 
     private JSONObject addBreakpointByOffset(JSONObject args) {
+        JSONObject unsupported = requireBreakpointSupport();
+        if (unsupported != null) return unsupported;
         String moduleName = args.getString("module_name");
         long offset = parseAddress(args.getString("offset"));
         boolean temporary = args.containsKey("temporary") && args.getBooleanValue("temporary");
@@ -791,7 +906,8 @@ public class McpTools {
             if (module == null) {
                 return errorResult("Module not found: " + moduleName);
             }
-            BreakPoint bp = emulator.attach().addBreakPoint(module, offset);
+            BreakPoint bp = emulator.attach().addBreakPoint(module, offset, this::skipRepeatedHit);
+            flushCode(module.base + offset, module.base + offset + 4);
             if (temporary) {
                 bp.setTemporary(true);
             }
@@ -860,63 +976,82 @@ public class McpTools {
     }
 
     private JSONObject continueExecution() {
-        server.injectCommand("c");
-        return textResult("Resumed.");
+        JSONObject error = requirePaused();
+        return error != null ? error : resume("c", "Resumed.");
     }
 
-
     private JSONObject stepOver() {
-        server.injectCommand("n");
-        return textResult("Stepping over.");
+        JSONObject error = requirePaused();
+        if (error != null) return error;
+        // LOCAL UB-10: the debugger's "n" always breaks at the next address, so it runs away on a taken branch.
+        boolean[] call = new boolean[1];
+        JSONObject result = server.runOnDebuggerThread(() -> {
+            long pc = readPc();
+            boolean thumb = emulator.is32Bit() && ARM.isThumb(emulator.getBackend());
+            Instruction insn = emulator.disassemble(pc, emulator.getBackend().mem_read(pc, 4), thumb, 1)[0];
+            call[0] = insn.getMnemonic().startsWith("bl") && !insn.getMnemonic().startsWith("ble")
+                    && !insn.getMnemonic().startsWith("blt") && !insn.getMnemonic().startsWith("bls");
+            if (call[0]) {
+                long next = pc + insn.getSize();
+                emulator.attach().addBreakPoint(thumb ? next | 1 : next, this::skipRepeatedHit).setTemporary(true);
+                flushCode(next, next + 4);
+            }
+            return textResult("");
+        });
+        if (result.containsKey("isError")) return result;
+        return call[0] ? resume("c", "Stepping over.") : step(1);
     }
 
     private JSONObject stepInto(JSONObject args) {
-        int count = args.containsKey("count") ? args.getIntValue("count") : 1;
-        if (count <= 1) {
-            server.injectCommand("s");
-        } else {
-            server.injectCommand("s" + count);
+        JSONObject error = requirePaused();
+        return error != null ? error : step(Math.max(1, args.containsKey("count") ? args.getIntValue("count") : 1));
+    }
+
+    private JSONObject step(int count) {
+        int[] steps = {count};
+        JSONObject result = server.runOnDebuggerThread(() -> {
+            if (prepareResume()) {
+                steps[0]++;
+            }
+            return textResult("Stepping " + count + " insn.");
+        });
+        if (!result.containsKey("isError")) {
+            server.resume("s" + steps[0]);
         }
-        return textResult("Stepping " + count + " insn.");
+        return result;
     }
 
     private JSONObject stepOut() {
-        if (!server.isDebugIdle()) {
-            return errorResult("Emulator is not in debug idle state.");
-        }
-        try {
-            JSONObject result = server.runOnDebuggerThread(() -> {
-                Backend backend = emulator.getBackend();
-                int lrReg = emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_LR : ArmConst.UC_ARM_REG_LR;
-                long lr = backend.reg_read(lrReg).longValue();
-                if (emulator.is32Bit()) {
-                    lr &= 0xffffffffL;
-                }
-                BreakPoint bp = emulator.attach().addBreakPoint(lr);
-                bp.setTemporary(true);
-                return textResult("Temporary breakpoint set at LR=0x" + Long.toHexString(lr));
-            });
-            if (result.containsKey("isError")) {
-                return result;
+        JSONObject error = requirePaused();
+        if (error != null) return error;
+        JSONObject result = server.runOnDebuggerThread(() -> {
+            JSONObject unsupported = requireBreakpointSupport();
+            if (unsupported != null) return unsupported;
+            long lr = emulator.getBackend().reg_read(emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_LR : ArmConst.UC_ARM_REG_LR).longValue();
+            if (emulator.is32Bit()) {
+                lr &= 0xffffffffL;
             }
-            server.injectCommand("c");
-            String text = result.getJSONArray("content").getJSONObject(0).getString("text");
-            return textResult(text + "\nResumed, will break at LR.");
-        } catch (Exception e) {
-            return errorResult("Step out failed: " + exMsg(e));
-        }
+            emulator.attach().addBreakPoint(lr, this::skipRepeatedHit).setTemporary(true);
+            flushCode(lr, lr + 4);
+            return textResult("Temporary breakpoint set at LR=0x" + Long.toHexString(lr) + ". Resumed, will break there.");
+        });
+        if (result.containsKey("isError")) return result;
+        return resume("c", result.getJSONArray("content").getJSONObject(0).getString("text"));
     }
 
     private JSONObject nextBlock() {
-        if (!server.isDebugIdle()) {
-            return errorResult("Emulator is not in debug idle state.");
-        }
+        JSONObject error = requirePaused();
+        if (error != null) return error;
         String backendClass = emulator.getBackend().getClass().getSimpleName();
         if (backendClass.contains("Hypervisor") || backendClass.contains("Dynarmic") || backendClass.contains("Kvm")) {
             return errorResult("next_block is not supported on " + backendClass + " backend. Only Unicorn/Unicorn2 backends support BlockHook.");
         }
-        server.injectCommand("nb");
-        return textResult("Resuming, break at next block.");
+        JSONObject result = server.runOnDebuggerThread(() -> {
+            flushCode(0, Long.MAX_VALUE);
+            leaveBlockOnResume = false; // re-entering here would count as the next block
+            return textResult("");
+        });
+        return result.containsKey("isError") ? result : resume("nb", "Resuming, break at next block.");
     }
 
     private JSONObject stepUntilMnemonic(JSONObject args) {
@@ -924,16 +1059,14 @@ public class McpTools {
         if (mnemonic == null || mnemonic.isEmpty()) {
             return errorResult("mnemonic parameter is required.");
         }
-        if (!server.isDebugIdle()) {
-            return errorResult("Emulator is not in debug idle state.");
-        }
+        JSONObject error = requirePaused();
+        if (error != null) return error;
         String backendClass = emulator.getBackend().getClass().getSimpleName();
         if (backendClass.contains("Hypervisor") || backendClass.contains("Dynarmic") || backendClass.contains("Kvm")) {
             return errorResult("step_until_mnemonic is not supported on " + backendClass +
                     " backend. Only Unicorn/Unicorn2 backends support per-instruction hook (setFastDebug).");
         }
-        server.injectCommand("s" + mnemonic);
-        return textResult("Resuming, break on '" + mnemonic + "'.");
+        return resume("s" + mnemonic, "Resuming, break on '" + mnemonic + "'.");
     }
 
     private JSONObject pollEvents(JSONObject args) {
@@ -975,7 +1108,7 @@ public class McpTools {
                 }
                 return false;
             });
-            StringBuilder msg = new StringBuilder("Trace read started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
+            StringBuilder msg = new StringBuilder(flushCode(0, Long.MAX_VALUE) + "Trace read started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
             if (breakOn != -1) {
                 msg.append(", will break on address 0x").append(Long.toHexString(breakOn));
             }
@@ -1011,7 +1144,7 @@ public class McpTools {
                 }
                 return false;
             });
-            StringBuilder msg = new StringBuilder("Trace write started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
+            StringBuilder msg = new StringBuilder(flushCode(0, Long.MAX_VALUE) + "Trace write started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
             if (breakOn != -1) {
                 msg.append(", will break on address 0x").append(Long.toHexString(breakOn));
             }
@@ -1132,7 +1265,7 @@ public class McpTools {
                     emu.attach().debug("trace_code break_on address hit: 0x" + Long.toHexString(address));
                 }
             });
-            StringBuilder msg = new StringBuilder("Trace code started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
+            StringBuilder msg = new StringBuilder(flushCode(begin, end) + "Trace code started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
             if (breakOn != -1) {
                 msg.append(", will break on PC 0x").append(Long.toHexString(breakOn));
             }
@@ -1378,6 +1511,11 @@ public class McpTools {
             return errorResult("Cannot call function while emulator is running.");
         }
         long address = parseAddress(args.getString("address"));
+        try { // LOCAL UB-08: executing unmapped memory aborts the JVM on Dynarmic
+            emulator.getBackend().mem_read(address, 4);
+        } catch (Exception e) {
+            return errorResult("Missing or unmapped function address: 0x" + Long.toHexString(address));
+        }
         return doCallFunction(address, args);
     }
 
@@ -1467,7 +1605,19 @@ public class McpTools {
                 sb.append("Caused by: ").append(cause.getClass().getName()).append(": ").append(cause.getMessage() != null ? cause.getMessage() : cause.getClass().getName()).append('\n');
             }
             return errorResult(sb.toString());
+        } finally {
+            stopTraces();
         }
+    }
+
+    /** LOCAL UB-11: traces are documented as removed when the call finishes, but nothing removed them. */
+    private void stopTraces() {
+        for (TraceHook hook : new TraceHook[]{activeTraceCode, activeTraceRead, activeTraceWrite}) {
+            if (hook != null) {
+                hook.stopTrace();
+            }
+        }
+        activeTraceCode = activeTraceRead = activeTraceWrite = null;
     }
 
     private Object parseCallArg(String argStr) throws DecoderException {
@@ -1938,7 +2088,7 @@ public class McpTools {
                 ((prot & 4) != 0 ? "x" : "-");
     }
 
-    private static JSONObject textResult(String text) {
+    static JSONObject textResult(String text) {
         JSONObject result = new JSONObject(true);
         JSONArray content = new JSONArray();
         JSONObject item = new JSONObject(true);

@@ -6,7 +6,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 # Standalone mode: run the self-contained fat jar built from this repo.
-# Build first:  JAVA_HOME=<jdk-21> ./mvnw -B -DskipTests package
+# Build first:  JAVA_HOME=<jdk-21> ./mvnw -B -DskipTests clean package
 WorkingDirectory=%h/github/android-unidbg-mcp
 EnvironmentFile=%h/.config/unidbg/slot-%i.conf
 ExecStartPre=/bin/bash -c 'for i in {1..10}; do ss -ltn | grep -q ":$UNIDBG_PORT " || exit 0; sleep 1; done; exit 1'

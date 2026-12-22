@@ -14,12 +14,15 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class McpServer {
 
@@ -31,6 +34,7 @@ public class McpServer {
     private HttpServer httpServer;
     private ExecutorService executor;
     private PipedOutputStream commandPipe;
+    private PipedInputStream commandIn;
     private InputStream originalIn;
     private volatile boolean debugIdle;
     private final BlockingQueue<JSONObject> eventQueue = new LinkedBlockingQueue<>();
@@ -50,10 +54,10 @@ public class McpServer {
 
     public void start() throws IOException {
         commandPipe = new PipedOutputStream();
-        PipedInputStream pipedIn = new PipedInputStream(commandPipe, 4096);
+        commandIn = new PipedInputStream(commandPipe, 4096);
 
         originalIn = System.in;
-        System.setIn(new MergedInputStream(originalIn, pipedIn));
+        System.setIn(new MergedInputStream(originalIn, commandIn));
 
         ThreadFactory daemonFactory = r -> {
             Thread t = new Thread(r);
@@ -62,7 +66,7 @@ public class McpServer {
             return t;
         };
         executor = Executors.newCachedThreadPool(daemonFactory);
-        httpServer = HttpServer.create(new InetSocketAddress(port), 0);
+        httpServer = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 0) /* LOCAL UB-05 */;
         httpServer.setExecutor(executor);
         httpServer.createContext("/sse", this::handleSse);
         httpServer.createContext("/message", this::handleMessage);
@@ -106,53 +110,163 @@ public class McpServer {
         }
     }
 
-    private final Object operationLock = new Object();
-    private volatile Callable<JSONObject> pendingOperation;
-    private volatile JSONObject pendingResult;
+    /** How long a tool call waits before a started operation is reported as still running. */
+    private static final long OPERATION_TIMEOUT_SECONDS = 30;
 
-    /**
-     * Execute an operation on the debugger thread (required for backend operations like hardware breakpoints).
-     * Blocks the calling thread until the debugger thread completes the operation.
-     */
-    public JSONObject runOnDebuggerThread(Callable<JSONObject> operation) {
-        synchronized (operationLock) {
-            pendingOperation = operation;
-            pendingResult = null;
-            injectCommand("_mcp");
-            try {
-                long deadline = System.currentTimeMillis() + 5000;
-                while (pendingResult == null) {
-                    long remaining = deadline - System.currentTimeMillis();
-                    if (remaining <= 0) {
-                        pendingOperation = null;
-                        return McpTools.errorResult("Operation timed out waiting for debugger thread");
-                    }
-                    operationLock.wait(remaining);
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                pendingOperation = null;
-                return McpTools.errorResult("Operation interrupted");
+    private static final class Operation {
+        final Callable<JSONObject> body;
+        final CompletableFuture<JSONObject> reply = new CompletableFuture<>();
+        boolean started;
+        /** The caller already got an interim reply; deliver the real result as a call_completed event. */
+        boolean detached;
+
+        Operation(Callable<JSONObject> body) {
+            this.body = body;
+        }
+
+        synchronized boolean detach(JSONObject interimReply) {
+            if (!started || reply.isDone()) {
+                return false;
             }
-            return pendingResult;
+            detached = true;
+            reply.complete(interimReply);
+            return true;
         }
     }
 
-    public void executePendingOperation() {
-        synchronized (operationLock) {
-            if (pendingOperation != null) {
-                try {
-                    pendingResult = pendingOperation.call();
-                } catch (Exception e) {
-                    pendingResult = McpTools.errorResult("Operation failed: " + e.getMessage());
+    // LOCAL UB-01: a queue instead of one slot guarded by a lock held for the whole native call, so
+    // that tools still work while an operation is paused at a breakpoint.
+    private final BlockingQueue<Operation> operations = new LinkedBlockingQueue<>();
+    private volatile Operation activeOperation;
+
+    /**
+     * Execute an operation on the debugger thread (required for backend operations like hardware breakpoints).
+     * Returns its result, or an interim reply if it pauses at a breakpoint or outlives the timeout; the
+     * result then arrives as a call_completed event.
+     */
+    public JSONObject runOnDebuggerThread(Callable<JSONObject> body) {
+        Operation operation = new Operation(body);
+        operations.add(operation);
+        wakeDebugger();
+        try {
+            return operation.reply.get(OPERATION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            if (operations.remove(operation)) {
+                return McpTools.errorResult("Operation timed out waiting for debugger thread");
+            }
+            // No effect if the operation finished while we were timing out: join() then gives its result.
+            synchronized (operation) {
+                if (operation.detach(McpTools.textResult("STILL RUNNING after " + OPERATION_TIMEOUT_SECONDS +
+                        "s. The result will arrive as a call_completed event via poll_events."))) {
+                    debugIdle = false; // refuse other tools; completion sets it back
                 }
-                pendingOperation = null;
-                operationLock.notifyAll();
+            }
+            return operation.reply.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            operations.remove(operation);
+            return McpTools.errorResult("Operation interrupted");
+        } catch (ExecutionException e) {
+            return McpTools.errorResult("Operation failed: " + e.getCause());
+        }
+    }
+
+    /**
+     * Resume emulation from the debugger loop. Tools are refused until the next stop or call_completed.
+     */
+    public void resume(String command) {
+        // Let every earlier "_mcp" be read by the current stop, or it would look like a new silent stop.
+        try {
+            wakeUp.get();
+        } catch (InterruptedException | ExecutionException e) {
+            log.warn("Waiting for the previous resume failed", e);
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        while (wakeUpsHandled.get() < wakeUpsSent.get() && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        wakeUpsHandled.set(wakeUpsSent.get()); // a line buffered by a loop that has since ended is lost
+        debugIdle = false;
+        reportSilentStop = true;
+        injectCommand(command);
+        wakeUp = executor.submit(() -> {
+            // The "_mcp" must be read by the loop of the *next* stop, so wait until this command was consumed.
+            try {
+                while (commandIn.available() > 0) {
+                    TimeUnit.MILLISECONDS.sleep(5);
+                }
+            } catch (IOException | InterruptedException e) {
+                return;
+            }
+            wakeDebugger();
+        });
+    }
+
+    // LOCAL UB-09: step_until_mnemonic stops without any event. If emulation is stopped after a resume
+    // and nothing reported it, report it here.
+    private volatile boolean reportSilentStop;
+    private final AtomicLong wakeUpsSent = new AtomicLong();
+    private final AtomicLong wakeUpsHandled = new AtomicLong();
+    private volatile Future<?> wakeUp = CompletableFuture.completedFuture(null);
+
+    private void wakeDebugger() {
+        wakeUpsSent.incrementAndGet();
+        injectCommand("_mcp");
+    }
+
+    private void reportSilentStop() {
+        if (!reportSilentStop) {
+            return;
+        }
+        reportSilentStop = false;
+        if (!debugIdle && mcpTools.isRunning()) {
+            queueEvent(mcpTools.describeStop());
+        }
+    }
+
+    /** Runs every queued operation. Re-entered from the debugger loop while an operation is paused. */
+    public void executePendingOperation() {
+        reportSilentStop();
+        wakeUpsHandled.incrementAndGet(); // after the line above: resume() arms it once we are level
+        Operation operation;
+        while ((operation = operations.poll()) != null) {
+            Operation outer = activeOperation;
+            synchronized (operation) {
+                operation.started = true;
+            }
+            activeOperation = operation;
+            JSONObject result;
+            try {
+                result = operation.body.call();
+            } catch (Throwable t) { // LOCAL UB-01: an Error must not leave the caller waiting
+                result = McpTools.errorResult("Operation failed: " + t);
+            } finally {
+                activeOperation = outer;
+            }
+            boolean detached;
+            synchronized (operation) {
+                detached = operation.detached;
+                operation.reply.complete(result);
+            }
+            if (detached) {
+                debugIdle = true;
+                JSONObject event = new JSONObject(true);
+                event.put("event", "call_completed");
+                event.put("result", result);
+                queueEvent(event);
             }
         }
     }
 
     public void queueEvent(JSONObject event) {
+        if ("breakpoint_hit".equals(event.getString("event"))) {
+            debugIdle = true;
+            Operation paused = activeOperation;
+            if (paused != null) {
+                paused.detach(McpTools.textResult("PAUSED at " + event.getString("pc") +
+                        " before returning. Inspect state, then continue_execution; the result will arrive as a call_completed event via poll_events."));
+            }
+        }
         if (!eventQueue.offer(event)) {
             throw new IllegalStateException();
         }
@@ -202,16 +316,11 @@ public class McpServer {
         String method = exchange.getRequestMethod();
         log.debug("[MCP] /sse {} from {} headers={}", method, exchange.getRemoteAddress(),
                 exchange.getRequestHeaders().entrySet());
-        if ("POST".equals(method)) {
-            handleStreamableHttp(exchange);
+        if (rejectNonLocal(exchange)) {
             return;
         }
-        if ("OPTIONS".equals(method)) {
-            log.debug("[MCP] /sse OPTIONS preflight");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Mcp-Session-Id");
-            exchange.sendResponseHeaders(204, -1);
+        if ("POST".equals(method)) {
+            handleStreamableHttp(exchange);
             return;
         }
         if (!"GET".equals(method)) {
@@ -225,11 +334,12 @@ public class McpServer {
         log.debug("[MCP] SSE session created: {}", session.getSessionId());
 
         session.attachSseStream(exchange);
-        session.sendEndpointEvent("http://localhost:" + port);
+        session.sendEndpointEvent(""); // LOCAL UB-05: relative, so it matches whichever loopback name the client used
 
         while (!session.isClosed()) {
             try {
-                TimeUnit.SECONDS.sleep(1);
+                TimeUnit.SECONDS.sleep(5);
+                session.sendKeepAlive(); // LOCAL UB-06: the only way to notice that the client left
             } catch (InterruptedException e) {
                 break;
             }
@@ -259,7 +369,6 @@ public class McpServer {
 
         if (rpcMethod != null && rpcMethod.startsWith("notifications/")) {
             log.debug("[MCP] notification: {}", rpcMethod);
-            exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
             exchange.sendResponseHeaders(202, -1);
             exchange.close();
             return;
@@ -270,18 +379,13 @@ public class McpServer {
         byte[] responseBytes = response.toJSONString().getBytes(StandardCharsets.UTF_8);
         log.debug("[MCP] /sse POST response ({}): {} bytes", rpcMethod, responseBytes.length);
         exchange.getResponseHeaders().set("Content-Type", "application/json");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
         exchange.sendResponseHeaders(200, responseBytes.length);
         exchange.getResponseBody().write(responseBytes);
         exchange.close();
     }
 
     private void handleMessage(HttpExchange exchange) throws IOException {
-        if ("OPTIONS".equals(exchange.getRequestMethod())) {
-            exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Methods", "POST, OPTIONS");
-            exchange.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type");
-            exchange.sendResponseHeaders(204, -1);
+        if (rejectNonLocal(exchange)) {
             return;
         }
 
@@ -321,7 +425,6 @@ public class McpServer {
             return;
         }
 
-        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
         exchange.sendResponseHeaders(202, -1);
         exchange.close();
 
@@ -399,7 +502,8 @@ public class McpServer {
                 "1. Breakpoint debug: paused at breakpoint, all tools available. Resume → next bp or exit.\n" +
                 "2. Custom tools (DebugRunnable): repeatable execution, set bp/trace BEFORE calling custom tool, poll_events after.\n\n" +
                 "## Execution Flow\n" +
-                "Execution tools return immediately. Always poll_events after for breakpoint_hit/execution_completed.\n\n" +
+                "call_function/call_symbol return the result. If they reply PAUSED (breakpoint) or STILL RUNNING, the result arrives later as a call_completed event.\n" +
+                "While paused: inspect, then continue_execution or a step tool, then poll_events for breakpoint_hit or call_completed.\n\n" +
                 "## call_function/call_symbol Arg Format\n" +
                 "Args array elements MUST be strings:\n" +
                 "- Hex integer: \"0x1234\" or \"1234\" (BOTH parsed as hex. \"128\"=0x128=296 decimal)\n" +
@@ -409,7 +513,8 @@ public class McpServer {
                 "## Backend Capabilities\n" +
                 "- Unicorn/Unicorn2: FULL (all tools)\n" +
                 "- Hypervisor: PARTIAL (limited hw breakpoints, 1 code trace, no next_block/step_until_mnemonic)\n" +
-                "- Dynarmic/KVM: MINIMAL (breakpoints only, no trace/step)\n\n" +
+                "- Dynarmic: MINIMAL (calls and memory only: no breakpoints, trace or step; patches to code that already ran are ignored)\n" +
+                "- KVM: MINIMAL (breakpoints only, no trace/step)\n\n" +
                 "## Tips\n" +
                 "- Prefer add_breakpoint_by_symbol/add_breakpoint_by_offset over find_symbol + add_breakpoint.\n" +
                 "- Use read_string/read_std_string/read_typed/read_pointer for structured data.\n" +
@@ -432,6 +537,28 @@ public class McpServer {
             arguments = new JSONObject();
         }
         return mcpTools.callTool(name, arguments);
+    }
+
+    /**
+     * LOCAL UB-05: refuse web pages (foreign Origin) and DNS rebinding (foreign Host).
+     */
+    private boolean rejectNonLocal(HttpExchange exchange) throws IOException {
+        String host = exchange.getRequestHeaders().getFirst("Host");
+        String origin = exchange.getRequestHeaders().getFirst("Origin");
+        if (isLoopback("http://" + host) && (origin == null || isLoopback(origin))) {
+            return false;
+        }
+        sendErrorResponse(exchange, 403, "Forbidden: local clients only");
+        return true;
+    }
+
+    private static boolean isLoopback(String url) {
+        try {
+            String host = URI.create(url).getHost();
+            return "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private void sendErrorResponse(HttpExchange exchange, int code, String message) throws IOException {

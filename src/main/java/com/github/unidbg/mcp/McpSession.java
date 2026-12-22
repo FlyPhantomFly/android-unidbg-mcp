@@ -30,7 +30,6 @@ public class McpSession {
         exchange.getResponseHeaders().set("Content-Type", "text/event-stream");
         exchange.getResponseHeaders().set("Cache-Control", "no-cache");
         exchange.getResponseHeaders().set("Connection", "keep-alive");
-        exchange.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
         exchange.sendResponseHeaders(200, 0);
         this.sseOutput = exchange.getResponseBody();
         this.closed = false;
@@ -48,12 +47,19 @@ public class McpSession {
         sendSseEvent("message", notification.toJSONString());
     }
 
-    private synchronized void sendSseEvent(String event, String data) {
+    public void sendKeepAlive() {
+        write(": keep-alive\n\n");
+    }
+
+    private void sendSseEvent(String event, String data) {
+        write("event: " + event + "\ndata: " + data + "\n\n");
+    }
+
+    private synchronized void write(String payload) {
         if (closed || sseOutput == null) {
             return;
         }
         try {
-            String payload = "event: " + event + "\ndata: " + data + "\n\n";
             sseOutput.write(payload.getBytes(StandardCharsets.UTF_8));
             sseOutput.flush();
         } catch (IOException e) {
