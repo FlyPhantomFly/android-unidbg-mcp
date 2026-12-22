@@ -83,7 +83,7 @@ OpenCode session
 
 ```
 src/main/java/com/github/unidbg/mcp/   MCP server: McpServer.java (HTTP/SSE + dispatch),
-                                       McpTools.java (all 41 tools), McpSession.java,
+                                       McpTools.java (all 42 tools), McpSession.java,
                                        MergedInputStream.java   [from upstream, with local fixes]
 src/main/java/McpServer.java           Runner: config resolution, emulator boot, target
                                        .so load, MCP server start, tool-call polling loop
@@ -113,7 +113,7 @@ dependencies during resolution.
 
 ---
 
-## Tool catalog (41 tools)
+## Tool catalog (42 tools)
 
 All tools are wrappers around one shared emulator. Call
 `check_connection` first — it reports architecture, backend, state, and module
@@ -184,6 +184,9 @@ Requires `isRunning=false`. Arguments passed as an array of strings:
 | `"0x1234"` or `"1234"` | **Both parsed as hex.** `"128"` = 0x128 = 296 decimal |
 | `"s:hello world"` | C string, auto-allocated |
 | `"b:48656c6c6f"` | Byte array (hex-encoded), auto-allocated |
+| `"l:0x1234"` | 64-bit integer (`long long`, `jlong`) on a 32-bit target, where plain numbers must fit 32 bits |
+| `"env"` | `JNIEnv*` |
+| `"jclass:com/example/Foo"`, `"js:text"`, `"jb:48656c6c6f"` | JNI handle of a class, string or byte array |
 | `"null"` | NULL pointer |
 
 | Tool | Parameters | Description |
@@ -192,6 +195,7 @@ Requires `isRunning=false`. Arguments passed as an array of strings:
 | `call_symbol` | `module_name`, `symbol_name`, `args[]`, `preview_size` | Same, resolving the address via module + exported symbol |
 | `continue_execution` | — | Resume from current PC |
 | `step_into` | `count` (default 1) | Execute N instructions then stop |
+| `stop_execution` | — | End the current call, whether it is running, paused or waiting; it then ends with a `STOPPED` result |
 | `step_over` | — | Step over the current instruction (runs calls to completion) |
 | `step_out` | — | Run until current function returns (breakpoint at LR) |
 | `next_block` | — | Break at next basic-block start. **Unicorn only** |
@@ -271,11 +275,13 @@ A typical workflow: `check_connection` →
 |---|---|---|
 | Idle | `idle=true running=false` | Everything except continue/step |
 | Paused at a breakpoint | `idle=true running=true` | Everything except `call_*` |
-| Running | `idle=false running=true` | `check_connection`, `poll_events` |
+| Running | `idle=false running=true` | `check_connection`, `poll_events`, `stop_execution` |
 
 `call_function` / `call_symbol` normally return the function's result. If the
 call hits a breakpoint they return `PAUSED at 0x...`; after 30 s they return
 `STILL RUNNING`. The result then arrives as a `call_completed` event.
+`stop_execution` ends such a call. A crash inside native code is reported as
+`Call FAILED`; the server log has the details.
 `continue_execution` and the step tools return at once: follow them with
 `poll_events` until `breakpoint_hit` or `call_completed`. One poll may return only
 the first few events, so repeat it when tracing.
@@ -302,10 +308,11 @@ Measured on 2026-12-21 at pin `30911d7e`. Check a build with
 | Dynarmic: breakpoints | Refused with an error |
 | Dynarmic: patching code that has already run | The old code keeps running; the tool prints a warning |
 | Dynarmic: native code using a bad address, e.g. `strlen(NULL)` | Can abort the JVM |
-| A native function that never returns | Blocks the slot until restart; there is no cancel |
-| Tracing a wide range | Events are not limited, so a long trace can exhaust memory |
+| Dynarmic: looping native code | Cannot be interrupted by `stop_execution`; restart the slot |
+| Tracing a wide range | At most 10,000 trace events are kept between polls; later ones are counted and dropped |
 | No authentication | Only local programs can connect, but any of them can |
-| 64-bit only | 32-bit libraries fail to load, and the systemd unit then restarts forever |
+| JNI | Java methods outside unidbg's `AbstractJni` are not implemented: a call that needs one reports `Call FAILED`, and if `JNI_OnLoad` needs one the server starts with a warning |
+| 32-bit | An odd address means Thumb in `disassemble`, `assemble` and `patch`; results show `r1` for 64-bit values |
 
 ### Operational notes
 
@@ -359,8 +366,9 @@ cp systemd/override.conf ~/.config/systemd/user/unidbg-mcp@.service.d/
 
 The unit runs `java -jar
 %h/github/android-unidbg-mcp/target/unidbg-mcp.jar`, waits up to 10 s for the
-port to be free, and restarts forever (`Restart=always` +
-`StartLimitIntervalSec=0`, which lives in `[Unit]`). The override pins
+port to be free, and restarts whenever it stops (`Restart=always` +
+`StartLimitIntervalSec=0`, which lives in `[Unit]`), except after a configuration
+error (exit code 2: bad library, port or backend). The override pins
 `JAVA_HOME`/`PATH` to Java 21 — edit the paths if your JDK differs
 (`readlink -f $(which java)` minus `/bin/java`).
 
@@ -451,9 +459,8 @@ local fixes: without it you get upstream's MCP server and its bugs.
 
 1. Clone unidbg and build: `git clone https://github.com/zhkl0228/unidbg.git
    ~/github/unidbg && cd ~/github/unidbg && ./mvnw install -DskipTests -Dgpg.skip=true`
-2. Copy the sources from this repo into the same relative paths (the maintained
-   checkout already carries them on its `deployment` branch, so this is only
-   needed for a fresh clone):
+2. Copy the sources from this repo into the same relative paths. Repeat this
+   after every update of this repo; a checkout with older copies keeps their bugs:
    ```bash
    cp -r src/main/java/com/github/unidbg/mcp ~/github/unidbg/unidbg-api/src/main/java/com/github/unidbg/
    cp src/main/java/McpServer.java           ~/github/unidbg/unidbg-android/src/test/java/

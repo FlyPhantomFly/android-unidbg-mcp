@@ -19,9 +19,9 @@ ss -tnH state close-wait 'sport = :9239' | wc -l     # leaked SSE clients
 
 | Symptom | Cause | Action |
 |---|---|---|
-| `check_connection` answers, every other tool hangs | A function that never returns; on builds without the local fixes, also a breakpoint or ~820 queued calls | Restart the slot |
+| `check_connection` answers, every other tool hangs | A looping function on Dynarmic (on Unicorn2 use `stop_execution`); on builds without the local fixes, also a breakpoint or ~820 queued calls | Restart the slot |
 | `CLOSE-WAIT` count keeps growing | A build without the local fixes: disconnected clients are never reaped | Update the slot |
-| Unit restarts every 5 s | `UNIDBG_LIB` missing, or a 32-bit library (`Must be 64-bit`) | Fix the slot config; the unit retries forever |
+| Unit is `failed` with exit code 2 | Bad config: missing or invalid library, port or backend. The journal names it | Fix the slot config, then start the unit |
 | `Address already in use` | A second instance on that port | Find it with `ss -ltnp`; do not kill a process you did not start |
 | ClassNotFound `McpServer` (overlay) | `mvn clean` removed the runner | `../mvnw test-compile -Dmaven.test.skip=false` in `unidbg-android` |
 | Tools missing in the client | The MCP entry is disabled, or the client started first | Enable it and restart the client |
@@ -30,7 +30,7 @@ ss -tnH state close-wait 'sport = :9239' | wc -l     # leaked SSE clients
 
 ## Retarget or add a slot
 
-1. `file target.so`: it must be `ELF 64-bit ... ARM aarch64`. Loading it executes `JNI_OnLoad`.
+1. `file target.so`: it must be an ARM or ARM aarch64 ELF; the word size is detected. Loading it executes `JNI_OnLoad`.
 2. Edit or create `slot-N.conf` with an unused port.
 3. `systemctl --user restart unidbg-mcp@N.service` (or `enable --now` for a new slot).
 4. Check the journal for `loaded <path> at 0x...` and `listening on ...`.
