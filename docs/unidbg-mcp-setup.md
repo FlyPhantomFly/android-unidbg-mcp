@@ -1,12 +1,12 @@
 > **Note:** this document describes the original *source-overlay* deployment
 > (copying the MCP sources into an unidbg checkout and running via `mvnw exec:java`).
 > The repo also supports a fully self-contained fat-jar build that needs no
-> unidbg clone — see [README.md](../README.md) (Setup A) for that path.
+> unidbg clone — see [README.md](../README.md) ("Quick start" and "Running it as a service") for that path.
 >
 > Paths here use the original `~/unidbg` checkout; the maintained one is
 > `~/github/unidbg`. The runner shown below is the original
 > one: breakpoints do not work with it, and it hangs after about 820 tool calls.
-> Use the current `src/main/java/` sources (README, Setup B) instead.
+> Use the current `src/main/java/` sources (README, "Building against your own unidbg") instead.
 
 unidbg MCP Server with OpenCode — Complete Setup Guide
 
