@@ -19,7 +19,7 @@ class Server:
         self.dynarmic = a.backend == "dynarmic"
         self.jstack = os.path.join(os.path.dirname(a.java), "jstack")
         self.cwd = tempfile.TemporaryDirectory()  # JVM crash logs land here
-        self.p = subprocess.Popen([a.java, "-jar", a.jar, a.lib, str(self.port)], cwd=self.cwd.name,
+        self.p = subprocess.Popen([a.java, "-Djava.io.tmpdir=" + self.cwd.name, "-jar", a.jar, a.lib, str(self.port)], cwd=self.cwd.name,
                                   stdin=subprocess.DEVNULL, env={**os.environ, "UNIDBG_BACKEND": a.backend}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(300):
             if self.p.poll() is not None:
@@ -213,7 +213,8 @@ def wide_search(s):
     sp = int(re.search(r"SP=0x(\w+)", s.tool("get_registers"))[1], 16)
     s.tool("write_memory", address=hex(sp - 64), hex_bytes="c0dec0de11223344")
     stack = s.tool("search_memory", pattern="c0dec0de11223344", start=hex(sp - 4096), end=hex(sp)) or ""
-    return "at most" in wide and "Found" in r and "Found" in stack, f"huge range -> {wide[:20]!r}, 4 GiB -> {r[:20]!r}, stack range -> {stack[:20]!r}"
+    scope = s.tool("search_memory", pattern="00", scope="stak") or ""
+    return "scope must" in scope and "at most" in wide and "Found" in r and "Found" in stack, f"huge range -> {wide[:20]!r}, 4 GiB -> {r[:20]!r}, stack range -> {stack[:20]!r}"
 
 
 def leftover_stop(s):
@@ -325,7 +326,14 @@ def arm32(s):
         s.tool("patch", address=hex(at), assembly="movs r0, #7")
         s.tool("patch", address=hex(at + 2), assembly="bx lr")
         seen.append("ret=0x7 " in call("atoi", "s:42"))
-    return all(seen), f"arch/args/disassemble/break/step/resume/patch: {seen}"
+        for i, x in enumerate(("movs r0, #1", "cmp r0, #5", f"blo #{hex((at & ~1) + 12)}", "nop", "nop", "bx lr", "nop", "bx lr")):
+            s.tool("patch", address=hex(at + 2 * i), assembly=x)
+        s.tool("add_breakpoint", address=hex(at + 4), temporary=True)
+        call("atoi", "s:1")
+        s.tool("poll_events", timeout_ms=2000)
+        s.tool("step_over")  # a taken branch, not a call
+        seen.append(hex((at & ~1) + 12) in s.tool("poll_events", timeout_ms=2000))
+    return all(seen), f"arch/args/disassemble/break/step/resume/patch/step_over blo: {seen}"
 
 
 def jni(s):
@@ -427,6 +435,45 @@ def step_leftover(s):
     return all(seen), f"paused inside, clean list; same with an own breakpoint there: {seen}"
 
 
+def threads(s):
+    """Threads created by native code run while a call waits, and can be debugged and stopped."""
+    c = dict(module_name="libc.so")
+    call = lambda f, *a: s.tool("call_symbol", 20, symbol_name=f, args=list(a), **c) or ""
+    buf = int(re.search(r"0x\w+", s.tool("allocate_memory", size=64, data="00" * 64))[0], 16)
+    body, out = s.sym("labs"), hex(buf + 32)
+    value = lambda: s.tool("read_typed", address=out, type="int64").split(": ")[1].strip()
+    handle = lambda: re.findall(r"0x\w+", s.tool("read_typed", address=hex(buf), type="pointer"))[1]
+
+    def start(*code):
+        for i, x in enumerate(code):
+            s.tool("patch", address=hex(body + 4 * i), assembly=x)
+        s.tool("write_memory", address=out, hex_bytes="00" * 8)
+        return "ret=0x0" in call("pthread_create", hex(buf), "null", hex(body), out)
+
+    work = ("mov x1, #7", "str x1, [x0]", "mov x0, #0", "ret")
+    seen = [start(*work), "1 more created" in s.tool("get_threads"), "ret=0x0" in call("pthread_join", handle(), "null"), value() == "7"]
+    if s.dynarmic:
+        return all(seen), f"created/listed/joined/ran: {seen}"
+    # breakpoint inside the thread, then finish normally; then the same but stop there
+    for tool in ("continue_execution", "stop_execution"):
+        start(*work)
+        s.tool("poll_events", timeout_ms=0)
+        s.tool("add_breakpoint", address=hex(body), temporary=True)
+        seen.append("PAUSED" in call("pthread_join", handle(), "null") and "tid=" in s.tool("get_threads"))
+        s.tool(tool, 15)
+        done = s.drain()
+        seen.append("ret=0x0" in done and value() == "7" if tool[0] == "c" else "STOPPED" in done)
+        seen.append("0x2a" in (s.atol() or ""))
+    # a thread that never ends
+    start(f"b #{hex(body)}")
+    with ThreadPoolExecutor(1) as pool:
+        join = pool.submit(call, "pthread_join", handle(), "null")
+        time.sleep(0.5)
+        seen.append("Stopped" in (s.tool("stop_execution", 15) or "") and "STOPPED" in join.result())
+    seen.append("0x2a" in (s.atol() or ""))
+    return all(seen), f"created/listed/joined/ran, break+continue, break+stop, endless+stop: {seen}"
+
+
 def jni_refs(s):
     """Objects passed to a call are freed by the next call, unless it uses them."""
     call = lambda *a: s.tool("call_symbol", module_name="libc.so", symbol_name="abs", args=list(a)) or ""
@@ -471,7 +518,7 @@ def main():
     cases = [catalog, call, loopback_only, web_origin, assemble_address, patch_after_run,
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
              wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
-             double_resume, step_leftover, jni_refs, sse_leak]
+             double_resume, step_leftover, threads, jni_refs, sse_leak]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 

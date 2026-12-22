@@ -51,6 +51,7 @@ public class McpServer {
                 .addBackendFactory(backend)
                 .build();
         emulator.getMemory().setLibraryResolver(new AndroidResolver(23));
+        emulator.getSyscallHandler().setEnableThreadDispatcher(true); // otherwise pthread_create succeeds but the thread never runs
         return emulator;
     }
 

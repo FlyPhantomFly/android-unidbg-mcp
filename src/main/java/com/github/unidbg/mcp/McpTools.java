@@ -665,6 +665,9 @@ public class McpTools {
         String startStr = args.getString("start");
         String endStr = args.getString("end");
         String scope = args.getString("scope");
+        if (scope != null && !scope.isEmpty() && !"stack".equalsIgnoreCase(scope) && !"heap".equalsIgnoreCase(scope)) {
+            return errorResult("scope must be 'stack' or 'heap'.");
+        }
         String permission = args.getString("permission");
         int maxResults = args.containsKey("max_results") ? args.getIntValue("max_results") : 50;
 
@@ -1127,6 +1130,9 @@ public class McpTools {
         });
     }
 
+    /** bl, blx, blr and their conditional forms, but not the branches ble, blt, bls and blo. */
+    private static final Pattern CALL_MNEMONIC = Pattern.compile("bl(x|r|ra[ab]z?)?|blx?(eq|ne|hs|cs|lo|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)");
+
     private JSONObject stepOver() {
         // LOCAL UB-10: the debugger's "n" always breaks at the next address, so it runs away on a taken branch.
         return resume("Stepping over.", () -> {
@@ -1134,7 +1140,7 @@ public class McpTools {
             boolean thumb = emulator.is32Bit() && ARM.isThumb(emulator.getBackend());
             Instruction insn = emulator.disassemble(pc, emulator.getBackend().mem_read(pc, 4), thumb, 1)[0];
             String mnemonic = insn.getMnemonic();
-            if (!mnemonic.startsWith("bl") || mnemonic.startsWith("ble") || mnemonic.startsWith("blt") || mnemonic.startsWith("bls")) {
+            if (!CALL_MNEMONIC.matcher(mnemonic).matches()) {
                 return stepCommand(1);
             }
             long next = pc + insn.getSize();
@@ -1961,13 +1967,17 @@ public class McpTools {
     private JSONObject getThreads() {
         try {
             List<Task> tasks = emulator.getThreadDispatcher().getTaskList();
-            if (tasks.isEmpty()) {
+            int starting = emulator.getThreadDispatcher().getTaskCount() - tasks.size();
+            if (tasks.isEmpty() && starting == 0) {
                 return textResult("No threads/tasks.");
             }
             StringBuilder sb = new StringBuilder();
             sb.append(String.format("%d thread(s):%n", tasks.size()));
             for (Task task : tasks) {
                 sb.append(String.format("  tid=%d: %s%n", task.getId(), task));
+            }
+            if (starting > 0) {
+                sb.append(starting).append(" more created but not started. Threads run only while a call is waiting.\n");
             }
             return textResult(sb.toString());
         } catch (Exception e) {

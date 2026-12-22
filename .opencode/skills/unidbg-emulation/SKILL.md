@@ -34,6 +34,7 @@ Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUS
 | Tracing a wide range | Every instruction is an event. Trace one function; the trace ends with the call. Beyond 10,000 unpolled events, later ones are dropped and counted. A poll returns 200 events (`max_events`) and says how many are waiting; poll on until `call_completed`. |
 | `Call FAILED` | The native code crashed or needed a Java method unidbg lacks. The slot journal names it. |
 | `read_memory` over 1 MiB is refused | Read in chunks. |
+| A thread the library started has done nothing yet | Threads run only while a call waits, e.g. in `pthread_join`. `get_threads` lists them. |
 
 ## Arguments
 

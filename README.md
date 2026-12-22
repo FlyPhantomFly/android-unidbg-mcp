@@ -289,9 +289,9 @@ Dynarmic has a few more catches:
 
 On either backend:
 
-- Threads don't run. If the library starts one, `pthread_create` succeeds but the
-  thread never does anything, and waiting for it hangs. End the call with
-  `stop_execution`.
+- Threads started by the library take turns instead of running at the same time.
+  A new thread only runs once a call waits for something, such as in
+  `pthread_join`. Between calls, nothing runs.
 - Java methods that unidbg doesn't implement make the call fail. If `JNI_OnLoad`
   needs one, the server still starts, but logs a warning.
 - At most 10,000 trace events are kept until you poll. The rest are dropped, and
