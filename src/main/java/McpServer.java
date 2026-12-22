@@ -39,7 +39,7 @@ public class McpServer {
     }
 
     private static AndroidEmulator boot(boolean is64Bit) {
-        // UNIDBG_BACKEND: unicorn2 (default; breakpoints, stepping, tracing) or dynarmic (calls only)
+        // UNIDBG_BACKEND: unicorn2 (default; breakpoints, stepping, tracing) or dynarmic (calls and breakpoints)
         String backendName = System.getenv().getOrDefault("UNIDBG_BACKEND", "unicorn2");
         BackendFactory backend;
         switch (backendName) {

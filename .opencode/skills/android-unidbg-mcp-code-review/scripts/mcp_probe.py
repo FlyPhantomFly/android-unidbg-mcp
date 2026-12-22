@@ -92,16 +92,54 @@ def patch_after_run(s):
     s.atol()
     at = s.sym("atol")
     for off, ins in ((0, "mov x0, #7"), (4, "ret")):
-        note = s.tool("patch", address=hex(at + off), assembly=ins)
-        warned = "WARNING" in (note or "")
+        s.tool("patch", address=hex(at + off), assembly=ins)
     r = s.atol()
-    return bool(r) and "0x7" in r or warned, f"patched atol to return 7 after it had run -> {r!r} warned={warned}"
+    return bool(r) and "0x7" in r, f"patched atol to return 7 after it had run -> {r!r}"
+
+
+def breakpoint_twice(s):
+    """A breakpoint added twice, also while paused at it, is still one breakpoint."""
+    at = hex(s.sym("atol"))
+    code = s.tool("read_memory", address=at, size=4)
+    seen = []
+    for temporary in (True, False):
+        s.tool("add_breakpoint", address=at)
+        s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="atol", temporary=temporary)
+        seen.append("PAUSED" in (s.atol() or ""))
+        s.tool("poll_events", timeout_ms=1000)
+        s.tool("add_breakpoint", address=at)
+        s.tool("continue_execution")
+        seen.append("0x2a" in s.drain())
+        s.tool("remove_breakpoint", address=at)
+        seen.append("0x2a" in (s.atol() or "") and s.tool("read_memory", address=at, size=4) == code)
+    return all(seen), f"stops/continues/gone after one removal, temporary and not: {seen}"
+
+
+def patch_breakpoint(s):
+    """A patch at a breakpoint must keep both, also after the breakpoint is removed, and while paused there."""
+    at = s.sym("atol")
+    s.tool("add_breakpoint", address=hex(at))
+    s.tool("patch", address=hex(at), assembly="mov x0, #7")
+    s.tool("patch", address=hex(at + 4), assembly="ret")
+    seen = ["PAUSED" in (s.atol() or "")]
+    s.tool("poll_events", timeout_ms=1000)
+    s.tool("patch", address=hex(at), assembly="mov x0, #8")
+    s.tool("continue_execution")
+    seen.append("ret=0x8" in s.drain())
+    seen.append("PAUSED" in (s.atol() or ""))
+    s.tool("remove_breakpoint", address=hex(at))
+    s.tool("add_breakpoint", address=hex(at))  # at the instruction we are paused at
+    s.tool("poll_events", timeout_ms=1000)
+    s.tool("continue_execution")
+    seen.append("ret=0x8" in s.drain())
+    s.tool("remove_breakpoint", address=hex(at))
+    seen.append("ret=0x8" in (s.atol() or ""))
+    return all(seen), f"stops/patched while paused/stops again/bp re-added in place/removed: {seen}"
 
 
 def breakpoint_cycle(s):
-    r = s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="atol") or ""
-    if s.dynarmic:
-        return "do not work" in r, f"refused on Dynarmic: {r!r}"
+    s.atol()  # translate it first
+    s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="atol")
     seen = []
     for _ in range(2):  # twice: a breakpoint must survive being hit
         seen.append("PAUSED" in (s.atol() or ""))
@@ -114,7 +152,14 @@ def breakpoint_cycle(s):
 
 def stepping(s):
     if s.dynarmic:
-        return True, "not applicable on Dynarmic"
+        s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="strtol", temporary=True)
+        s.tool("call_symbol", module_name="libc.so", symbol_name="atoi", args=["s:42"])
+        s.tool("poll_events", timeout_ms=2000)
+        refused = "cannot run single" in (s.tool("step_into") or "")
+        s.tool("step_out")
+        back = hex(s.sym("atoi") + 20) in (s.tool("poll_events", timeout_ms=3000) or "")
+        s.tool("continue_execution")
+        return refused and back and "0x2a" in s.drain(), f"step_into refused={refused}, step_out={back}"
     wait = lambda: s.tool("poll_events", timeout_ms=3000) or ""
 
     def run(stop_at, *steps):
@@ -168,7 +213,8 @@ def edit_while_paused(s):
 
 def idle_resume(s):
     r = [s.tool(t) or "" for t in ("continue_execution", "step_into", "step_out")]
-    return all("Nothing is paused" in x for x in r) and "0x2a" in (s.atol() or ""), "resume tools refused while idle"
+    refusals = ("Nothing is paused", "cannot run single") if s.dynarmic else ("Nothing is paused",)
+    return all(any(m in x for m in refusals) for x in r) and "0x2a" in (s.atol() or ""), "resume tools refused while idle"
 
 
 def long_call(s):
@@ -315,7 +361,12 @@ def arm32(s):
     seen = ["ARM32" in s.tool("check_connection"), "ret=0x2a" in call("strtol", "s:2a", "null", "10")]
     at = s.sym("atoi")
     seen.append(bool(at & 1) and "movs r1, #0" in s.tool("disassemble", address=hex(at), count=1))
-    if not s.dynarmic:
+    if s.dynarmic:
+        s.tool("add_breakpoint_by_symbol", symbol_name="atoi", **c)
+        seen.append("PAUSED" in call("atoi", "s:42"))
+        s.tool("continue_execution")
+        seen.append("ret=0x2a" in s.drain())
+    else:
         s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c)
         seen.append("PAUSED" in call("atoi", "s:42"))
         s.tool("poll_events", timeout_ms=2000)
@@ -391,8 +442,6 @@ def stop_then_use(s):
 
 def double_resume(s):
     """Two clients resume the same stop: only one may succeed, or the next breakpoint is skipped."""
-    if s.dynarmic:
-        return True, "not applicable on Dynarmic"
     both = skipped = early = 0
     at = s.sym("getpid")
     # The loop between the two breakpoints runs longer than the two requests are apart.
@@ -452,8 +501,6 @@ def threads(s):
 
     work = ("mov x1, #7", "str x1, [x0]", "mov x0, #0", "ret")
     seen = [start(*work), "1 more created" in s.tool("get_threads"), "ret=0x0" in call("pthread_join", handle(), "null"), value() == "7"]
-    if s.dynarmic:
-        return all(seen), f"created/listed/joined/ran: {seen}"
     # breakpoint inside the thread, then finish normally; then the same but stop there
     for tool in ("continue_execution", "stop_execution"):
         start(*work)
@@ -464,6 +511,8 @@ def threads(s):
         done = s.drain()
         seen.append("ret=0x0" in done and value() == "7" if tool[0] == "c" else "STOPPED" in done)
         seen.append("0x2a" in (s.atol() or ""))
+    if s.dynarmic:
+        return all(seen), f"created/listed/joined/ran, break+continue, break+stop: {seen}"
     # a thread that never ends
     start(f"b #{hex(body)}")
     with ThreadPoolExecutor(1) as pool:
@@ -515,7 +564,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=8)
     a = ap.parse_args()
     a.jar, a.lib = os.path.abspath(a.jar), os.path.abspath(a.lib)
-    cases = [catalog, call, loopback_only, web_origin, assemble_address, patch_after_run,
+    cases = [catalog, call, loopback_only, web_origin, assemble_address, patch_after_run, breakpoint_twice, patch_breakpoint,
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
              wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, threads, jni_refs, sse_leak]

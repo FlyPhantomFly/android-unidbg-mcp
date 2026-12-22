@@ -275,14 +275,14 @@ libraries, so they don't show up.
 
 ## Backends and limitations
 
-**Unicorn2**, the default, supports every tool. **Dynarmic** can only call
-functions and work with memory: no breakpoints, stepping or tracing. Use it when
-you just need plain calls.
+**Unicorn2**, the default, supports every tool. **Dynarmic** can call functions,
+work with memory, patch code and stop at breakpoints. It has no tracing, and of
+the stepping tools only `step_out` works.
 
 Dynarmic has a few more catches:
 
-- If you patch code that has already run, the old version keeps running. The
-  tool warns you about it.
+- While a breakpoint is set, reading or disassembling its address shows the
+  `brk` instruction that Dynarmic puts there, not the original code.
 - Native code that uses a bad address, such as `strlen(NULL)`, can take down the
   whole server.
 - An endless loop cannot be stopped. Restart the server.

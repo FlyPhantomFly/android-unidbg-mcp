@@ -40,6 +40,7 @@ import unicorn.UnicornConst;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -351,34 +352,91 @@ public class McpTools {
         return emulator.getBackend().getClass().getSimpleName().contains("Dynarmic");
     }
 
-    /** LOCAL UB-03: resuming from a breakpoint on Dynarmic hits it again forever. */
-    private JSONObject requireBreakpointSupport() {
-        return isDynarmic() ? errorResult("Breakpoints do not work on the Dynarmic backend. Use the Unicorn2 backend.") : null;
-    }
-
     /**
-     * LOCAL UB-02: backends keep running code they have already translated, so memory writes, breakpoints
-     * and hooks added later are missed. Drop the translations in [begin, end), and if emulation is paused
-     * also leave the current block on resume. Returns a warning if the backend cannot do that.
+     * LOCAL UB-02: backends keep running code they have already translated, so changes to it are missed. Drop the
+     * translations in [begin, end). The unidbg backends do this themselves when a breakpoint or hook is added.
      */
-    private String flushCode(long begin, long end) {
-        boolean executable = false;
+    private void codeChanged(long begin, long end) {
         for (MemoryMap map : emulator.getMemory().getMemoryMap()) {
             long from = Math.max(begin, map.base);
             long to = Math.min(end, map.base + map.size);
             if (from < to && (map.prot & UnicornConst.UC_PROT_EXEC) != 0) {
-                executable = true;
-                emulator.getBackend().removeJitCodeCache(from, to);
+                if (isDynarmic()) {
+                    callDynarmic("invalidateCode", new Class<?>[]{long.class, int.class}, from, (int) (to - from));
+                } else {
+                    emulator.getBackend().removeJitCodeCache(from, to);
+                }
+                leaveBlock();
             }
         }
-        if (!executable) {
-            return "";
+    }
+
+    /**
+     * Dynarmic puts a trap instruction in place of the code under a breakpoint and restores that code when the
+     * breakpoint is removed, which would undo a write: lift the breakpoints in the way and set them again.
+     */
+    private void writeCode(long address, byte[] data) {
+        Debugger debugger = emulator.attach();
+        Map<Long, BreakPoint> lifted = new LinkedHashMap<>();
+        if (isDynarmic()) {
+            debugger.getBreakPoints().forEach((at, breakPoint) -> {
+                if (at < address + data.length && at + 4 > address) {
+                    lifted.put(at, breakPoint);
+                }
+            });
+            lifted.keySet().forEach(debugger::removeBreakPoint);
         }
-        if (isDynarmic()) { // removeJitCodeCache does nothing there
-            return "\nWARNING: if this code has already run, Dynarmic keeps executing the old version. Patch before the first call.";
+        try {
+            emulator.getBackend().mem_write(address, data);
+            codeChanged(address, address + data.length);
+        } finally {
+            lifted.forEach((at, old) -> {
+                BreakPoint breakPoint = debugger.addBreakPoint(old.isThumb() ? at | 1 : at, old.getCallback());
+                breakPoint.setTemporary(old.isTemporary());
+                if (stepBreakPoints.get(at) == old) {
+                    stepBreakPoints.put(at, breakPoint);
+                }
+                breakPointAdded(at);
+            });
         }
-        leaveBlockOnResume = emulator.isRunning();
-        return "";
+    }
+
+    /** Adding a second breakpoint at an address leaves one behind on Dynarmic that cannot be removed. */
+    private void replaceBreakPoint(long address) {
+        if (isDynarmic()) {
+            emulator.attach().removeBreakPoint(codeAddress(address));
+        }
+    }
+
+    private void breakPointAdded(long address) {
+        if (!isDynarmic()) {
+            leaveBlock();
+        } else if (emulator.isRunning() && codeAddress(address) == readPc()) {
+            // Dynarmic is about to run the instruction we are paused at and expects the real one there
+            callDynarmic("liftBreakPoint", new Class<?>[]{long.class}, codeAddress(address));
+        }
+    }
+
+    /** Calls a method that unidbg keeps to its backends. */
+    private void callDynarmic(String name, Class<?>[] types, Object... args) {
+        Backend backend = emulator.getBackend();
+        for (Class<?> type = backend.getClass(); type != null; type = type.getSuperclass()) {
+            try {
+                Method method = type.getDeclaredMethod(name, types);
+                method.setAccessible(true);
+                method.invoke(backend, args);
+                return;
+            } catch (NoSuchMethodException ignored) { // declared further up
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+        throw new IllegalStateException("no " + name);
+    }
+
+    /** LOCAL UB-02: while paused, the rest of the current block is already translated: leave it on resume. */
+    private void leaveBlock() {
+        leaveBlockOnResume = emulator.isRunning() && !isDynarmic();
     }
 
     private boolean leaveBlockOnResume;
@@ -437,7 +495,7 @@ public class McpTools {
             BreakPoint breakPoint = debugger.addBreakPoint(address, this::skipRepeatedHit);
             breakPoint.setTemporary(true);
             stepBreakPoints.put(code, breakPoint);
-            flushCode(code, code + 4);
+            breakPointAdded(code);
         }
     }
 
@@ -615,8 +673,8 @@ public class McpTools {
         }
         try {
             byte[] data = Hex.decodeHex(hexBytes.toCharArray());
-            emulator.getBackend().mem_write(address, data);
-            return textResult("Written " + data.length + " bytes to 0x" + Long.toHexString(address) + flushCode(address, address + data.length));
+            writeCode(address, data);
+            return textResult("Written " + data.length + " bytes to 0x" + Long.toHexString(address));
         } catch (DecoderException e) {
             return errorResult("Invalid hex string: \"" + hexBytes + "\". Expected hex-encoded bytes, e.g. \"48656c6c6f\" for \"Hello\".");
         } catch (Exception e) {
@@ -982,22 +1040,21 @@ public class McpTools {
             address = codeAddress(address);
             KeystoneEncoded encoded = keystone.assemble(assembly, (int) address);
             byte[] code = encoded.getMachineCode();
-            emulator.getBackend().mem_write(address, code);
+            writeCode(address, code);
             return textResult("Patched " + code.length + " bytes at 0x" + Long.toHexString(address) +
-                    ": " + Hex.encodeHexString(code) + flushCode(address, address + code.length));
+                    ": " + Hex.encodeHexString(code));
         } catch (Exception e) {
             return errorResult("Patch failed: " + exMsg(e));
         }
     }
 
     private JSONObject addBreakpoint(JSONObject args) {
-        JSONObject unsupported = requireBreakpointSupport();
-        if (unsupported != null) return unsupported;
         long address = parseAddress(args.getString("address"));
         boolean temporary = args.containsKey("temporary") && args.getBooleanValue("temporary");
         try {
+            replaceBreakPoint(address);
             BreakPoint bp = emulator.attach().addBreakPoint(address, this::skipRepeatedHit);
-            flushCode(address, address + 4);
+            breakPointAdded(address);
             if (temporary) {
                 bp.setTemporary(true);
             }
@@ -1009,8 +1066,6 @@ public class McpTools {
     }
 
     private JSONObject addBreakpointBySymbol(JSONObject args) {
-        JSONObject unsupported = requireBreakpointSupport();
-        if (unsupported != null) return unsupported;
         String moduleName = args.getString("module_name");
         String symbolName = args.getString("symbol_name");
         boolean temporary = args.containsKey("temporary") && args.getBooleanValue("temporary");
@@ -1020,6 +1075,10 @@ public class McpTools {
                 return errorResult("Module not found: " + moduleName);
             }
             Debugger debugger = emulator.attach();
+            Symbol existing = module.findSymbolByName(symbolName, false);
+            if (existing != null) {
+                replaceBreakPoint(existing.getAddress());
+            }
             BreakPoint bp = debugger.addBreakPoint(module, symbolName, this::skipRepeatedHit);
             if (bp == null) {
                 return errorResult("Symbol '" + symbolName + "' not found in " + moduleName);
@@ -1034,7 +1093,7 @@ public class McpTools {
                     break;
                 }
             }
-            flushCode(addr, addr + 4);
+            breakPointAdded(addr);
             String typeStr = temporary ? "Temporary breakpoint" : "Breakpoint";
             return textResult(typeStr + " added at " + symbolName + " (0x" + Long.toHexString(addr) +
                     ", " + moduleName + "+0x" + Long.toHexString(addr - module.base) + ")");
@@ -1044,8 +1103,6 @@ public class McpTools {
     }
 
     private JSONObject addBreakpointByOffset(JSONObject args) {
-        JSONObject unsupported = requireBreakpointSupport();
-        if (unsupported != null) return unsupported;
         String moduleName = args.getString("module_name");
         long offset = parseAddress(args.getString("offset"));
         boolean temporary = args.containsKey("temporary") && args.getBooleanValue("temporary");
@@ -1054,8 +1111,9 @@ public class McpTools {
             if (module == null) {
                 return errorResult("Module not found: " + moduleName);
             }
+            replaceBreakPoint(module.base + offset);
             BreakPoint bp = emulator.attach().addBreakPoint(module, offset, this::skipRepeatedHit);
-            flushCode(module.base + offset, module.base + offset + 4);
+            breakPointAdded(module.base + offset);
             if (temporary) {
                 bp.setTemporary(true);
             }
@@ -1134,6 +1192,7 @@ public class McpTools {
     private static final Pattern CALL_MNEMONIC = Pattern.compile("bl(x|r|ra[ab]z?)?|blx?(eq|ne|hs|cs|lo|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)");
 
     private JSONObject stepOver() {
+        if (isDynarmic()) return noSingleStep();
         // LOCAL UB-10: the debugger's "n" always breaks at the next address, so it runs away on a taken branch.
         return resume("Stepping over.", () -> {
             long pc = readPc();
@@ -1150,7 +1209,12 @@ public class McpTools {
         });
     }
 
+    private static JSONObject noSingleStep() {
+        return errorResult("Dynarmic cannot run single instructions. Use breakpoints or step_out, or the Unicorn2 backend.");
+    }
+
     private JSONObject stepInto(JSONObject args) {
+        if (isDynarmic()) return noSingleStep();
         int count = Math.max(1, args.containsKey("count") ? args.getIntValue("count") : 1);
         return resume("Stepping " + count + " insn.", () -> stepCommand(count));
     }
@@ -1174,7 +1238,6 @@ public class McpTools {
             return errorResult("next_block is not supported on " + backendClass + " backend. Only Unicorn/Unicorn2 backends support BlockHook.");
         }
         return resume("Resuming, break at next block.", () -> {
-            flushCode(0, Long.MAX_VALUE);
             leaveBlockOnResume = false; // re-entering here would count as the next block
             prepareResume();
             return "nb";
@@ -1246,7 +1309,8 @@ public class McpTools {
                 return false;
             });
             activeTraceRead.setRedirect(new PrintStream(OutputStream.nullOutputStream())); // the events are enough; do not fill the log
-            StringBuilder msg = new StringBuilder(flushCode(0, Long.MAX_VALUE) + "Trace read started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
+            leaveBlock();
+            StringBuilder msg = new StringBuilder("Trace read started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
             if (breakOn != -1) {
                 msg.append(", will break on address 0x").append(Long.toHexString(breakOn));
             }
@@ -1283,7 +1347,8 @@ public class McpTools {
                 return false;
             });
             activeTraceWrite.setRedirect(new PrintStream(OutputStream.nullOutputStream())); // the events are enough; do not fill the log
-            StringBuilder msg = new StringBuilder(flushCode(0, Long.MAX_VALUE) + "Trace write started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
+            leaveBlock();
+            StringBuilder msg = new StringBuilder("Trace write started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
             if (breakOn != -1) {
                 msg.append(", will break on address 0x").append(Long.toHexString(breakOn));
             }
@@ -1405,7 +1470,8 @@ public class McpTools {
                 }
             });
             activeTraceCode.setRedirect(new PrintStream(OutputStream.nullOutputStream())); // the events are enough; do not fill the log
-            StringBuilder msg = new StringBuilder(flushCode(begin, end) + "Trace code started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
+            leaveBlock();
+            StringBuilder msg = new StringBuilder("Trace code started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
             if (breakOn != -1) {
                 msg.append(", will break on PC 0x").append(Long.toHexString(breakOn));
             }
@@ -1788,7 +1854,19 @@ public class McpTools {
             clearPendingStops();
             removeStepBreakPoints();
             dropMainTasks();
+            if (isDynarmic() && server.isStopRequested()) {
+                server.withoutStops(this::dropPendingHalt);
+            }
         }
+    }
+
+    /**
+     * Dynarmic keeps a stop that arrives just after emulation ended, and the next call would then end at once. Use
+     * it up on a run of the return address, which holds nothing but the svc that ends a call.
+     */
+    private void dropPendingHalt() {
+        long address = emulator.getReturnAddress();
+        emulator.getBackend().emu_start(address, address, 0, 0);
     }
 
     /**

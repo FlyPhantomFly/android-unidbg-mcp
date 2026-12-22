@@ -4,7 +4,7 @@ Work top to bottom; skip a section only by recording why. Each check names the f
 
 ## Pin and build
 
-- [ ] `unidbg.version` appears once in `<properties>`; all four unidbg artifacts (`unidbg-android`, `unidbg-api`, `unidbg-dynarmic`, `unidbg-unicorn2`) use it. A hardcoded sha on one artifact is a drift finding.
+- [ ] `unidbg.version` appears once in `<properties>`; all three unidbg artifacts (`unidbg-android`, `unidbg-api`, `unidbg-dynarmic`) use it. A hardcoded sha on one artifact is a drift finding.
 - [ ] The JitPack POM for the pin resolves (`.../<sha>/<artifact>-<sha>.pom`). Catches a pin bump to an unbuilt/unknown commit.
 - [ ] Explicit transitive pins (`fastjson`, `commons-io`, `commons-codec`, `commons-collections4`, `slf4j-api`, `unicorn`, `capstone`, `keystone`, `demumble`) still match what unidbg declares at the pinned commit. Catches a version bump in `pom.xml` that silently diverges from upstream — or an upstream bump this repo should mirror.
 - [ ] The invalid-JitPack-POM comment is still true and still explains why the explicit pins exist. Catches someone "cleaning up" the pins and breaking resolution.
@@ -31,7 +31,7 @@ Work top to bottom; skip a section only by recording why. Each check names the f
 - [ ] Allocation bookkeeping (`allocate_memory`/`free_memory`/`list_allocations`): malloc-vs-mmap selection rules hold, no double-free, no unbounded growth.
 - [ ] Event queue: `breakpoint_hit`, `execution_completed`, and trace events are delivered through `poll_events`; trace auto-removal on breakpoint/step/finish matches the README. Prove delivery with a real breakpoint through the runner; reading `McpTools` alone does not show that nothing calls it.
 - [ ] Breakpoint variants (`address`, `module+offset`, `module+symbol`) normalize consistently; symbol lookups only see exports.
-- [ ] Backend capability gating matches the README matrix (Unicorn2 full; Hypervisor partial; KVM breakpoints only; Dynarmic calls and memory only). Unsupported operations should fail clearly, not silently no-op.
+- [ ] Backend capability gating matches the README matrix (Unicorn2 full; Hypervisor partial; KVM breakpoints only; Dynarmic calls, memory, breakpoints and step_out). Unsupported operations should fail clearly, not silently no-op.
 - [ ] iOS-only tools (`dump_objc_class`, `dump_gpb_protobuf`, ObjC helpers) do not break Android builds and are documented as unavailable without `unidbg-ios`.
 
 ## Docs

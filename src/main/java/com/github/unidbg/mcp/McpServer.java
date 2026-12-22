@@ -317,6 +317,13 @@ public class McpServer {
         return false;
     }
 
+    /** Runs body, on the debugger thread, while stopCall cannot stop emulation. */
+    void withoutStops(Runnable body) {
+        synchronized (outermostOperation) {
+            body.run();
+        }
+    }
+
     boolean isStopRequested() {
         Operation call = outermostOperation;
         return call != null && call.stopRequested;
@@ -588,7 +595,7 @@ public class McpServer {
                 "## Backend Capabilities\n" +
                 "- Unicorn/Unicorn2: FULL (all tools)\n" +
                 "- Hypervisor: PARTIAL (limited hw breakpoints, 1 code trace, no next_block/step_until_mnemonic)\n" +
-                "- Dynarmic: MINIMAL (calls and memory only: no breakpoints, trace or step; patches to code that already ran are ignored)\n" +
+                "- Dynarmic: MINIMAL (calls, memory, patches, breakpoints and step_out; no trace or other steps; a breakpoint address reads as brk)\n" +
                 "- KVM: MINIMAL (breakpoints only, no trace/step)\n\n" +
                 "## Tips\n" +
                 "- Prefer add_breakpoint_by_symbol/add_breakpoint_by_offset over find_symbol + add_breakpoint.\n" +

@@ -9,7 +9,7 @@ Behaviour below was measured on 2026-12-21. A slot running an older build (befor
 
 ## Start
 
-1. `check_connection`: confirm the backend. `Unicorn2Backend (FULL)` supports everything; Dynarmic (`MINIMAL`) supports only calls, memory and patching.
+1. `check_connection`: confirm the backend. `Unicorn2Backend (FULL)` supports everything; Dynarmic (`MINIMAL`) supports calls, memory, patching, breakpoints and `step_out`, but no tracing or other steps.
 2. `list_modules`: take the target's base from here. Only offsets carry over between unidbg, IDA and a device.
 3. Work strictly one call at a time.
 
@@ -30,7 +30,7 @@ Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUS
 | `STILL RUNNING` after 30 s: the function is slow or endless | Keep polling for `call_completed`, or `stop_execution`. On Dynarmic a loop cannot be interrupted; restart the slot. |
 | "Nothing is paused at a breakpoint" | The call already finished. Set a breakpoint and call again. |
 | "not in debug idle state" | Emulation is running. `poll_events` first. |
-| Dynarmic warns that code may already have run | Restart the slot and patch before the first call. `JNI_OnLoad` has already run. |
+| Dynarmic shows `brk` at an address | A breakpoint is set there. Remove it to see the real instruction. |
 | Tracing a wide range | Every instruction is an event. Trace one function; the trace ends with the call. Beyond 10,000 unpolled events, later ones are dropped and counted. A poll returns 200 events (`max_events`) and says how many are waiting; poll on until `call_completed`. |
 | `Call FAILED` | The native code crashed or needed a Java method unidbg lacks. The slot journal names it. |
 | `read_memory` over 1 MiB is refused | Read in chunks. |
