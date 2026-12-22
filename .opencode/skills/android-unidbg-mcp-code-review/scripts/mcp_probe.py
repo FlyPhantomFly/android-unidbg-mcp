@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Behavioural probe for the unidbg MCP runner. Boots private JVMs; never touches a slot.
 
-usage: mcp_probe.py JAR TARGET_SO [--backend unicorn2|dynarmic] [--java PATH] [--skip-pipe]
-Each case prints OK or DEFECT. Exit status is the number of DEFECT/ERROR cases.
-Expects unidbg's bundled SDK 23 arm64 libc.so. Takes about a minute (the pipe case dominates).
+usage: mcp_probe.py JAR TARGET_SO [--backend unicorn2|dynarmic] [--java PATH] [--jna DIR] [--skip-pipe]
+                    [--only CASE,CASE] [--jobs N]
+Each case prints OK, DEFECT or SKIP. Exit status is the number of DEFECT/ERROR cases.
+Expects unidbg's bundled SDK 23 arm64 libc.so. Takes one to two minutes. Timeouts on a busy machine are not defects:
+check the load, then rerun those cases with --only and fewer --jobs.
 """
 import argparse, json, os, re, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +21,7 @@ class Server:
         self.cwd = tempfile.TemporaryDirectory()  # JVM crash logs land here
         self.p = subprocess.Popen([a.java, "-jar", a.jar, a.lib, str(self.port)], cwd=self.cwd.name,
                                   stdin=subprocess.DEVNULL, env={**os.environ, "UNIDBG_BACKEND": a.backend}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(150):
+        for _ in range(300):
             if self.p.poll() is not None:
                 raise RuntimeError(f"runner exited {self.p.returncode}")
             try:
@@ -27,6 +29,7 @@ class Server:
                 return
             except OSError:
                 time.sleep(0.2)
+        self.__exit__()
         raise RuntimeError("runner never listened")
 
     def __enter__(self): return self
@@ -66,7 +69,7 @@ class Server:
 
 def catalog(s):
     n = len(s.rpc("tools/list")["result"]["tools"])
-    return n == 41, f"{n} tools (README says 41)"
+    return n == 42, f"{n} tools (README says 42)"
 
 
 def call(s):
@@ -236,7 +239,7 @@ def late_resume(s):
         s.tool("patch", address=hex(at + off), assembly=ins)
     with ThreadPoolExecutor(1) as pool:
         start = time.time()
-        slow = pool.submit(s.tool, "call_function", 40, address=hex(at), args=["0x20000000" if s.dynarmic else "0x8000000"])
+        slow = pool.submit(s.tool, "call_function", 40, address=hex(at), args=["0x20000000" if s.dynarmic else "0x4000000"])
         time.sleep(0.3)
         running = not slow.done()
         r = s.tool("continue_execution", 40) or ""
@@ -245,6 +248,97 @@ def late_resume(s):
     time.sleep(0.5)
     after = s.atol() or ""
     return running and "Nothing is paused" in r and "0x2a" in after, f"call took {took:.1f}s, resume -> {r[:20]!r}, then {after!r}"
+
+
+def stop_call(s):
+    """stop_execution must end a running, waiting or paused call, and leave the next call intact."""
+    c = dict(module_name="libc.so")
+    buf = re.search(r"0x\w+", s.tool("allocate_memory", size=64, data="00" * 64))[0]
+    seen = []
+
+    def stop_during(tool, **args):
+        with ThreadPoolExecutor(1) as pool:
+            call = pool.submit(s.tool, tool, 40, **args)
+            time.sleep(0.3)
+            stopped = "Stopped" in (s.tool("stop_execution", 15) or "")
+            return stopped and "STOPPED" in (call.result() or "") and "0x2a" in (s.atol() or "")
+
+    s.tool("call_symbol", symbol_name="pthread_mutex_lock", args=[buf], **c)
+    seen.append(stop_during("call_symbol", symbol_name="pthread_mutex_lock", args=[buf], **c))  # deadlock
+    at = s.sym("getpid")
+    s.tool("patch", address=hex(at), assembly="b #" + hex(at))
+    if s.dynarmic:
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(s.tool, "call_function", 3, address=hex(at))
+            time.sleep(0.3)
+            seen.append("cannot interrupt" in (s.tool("stop_execution", 15) or ""))
+        return all(seen), f"waiting call stopped, looping call reported as unstoppable: {seen}"
+    seen += [stop_during("call_function", address=hex(at)) for _ in range(5)]
+    s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c)
+    s.tool("call_symbol", symbol_name="atoi", args=["s:1"], **c)
+    seen.append("Stopped" in (s.tool("stop_execution", 15) or "") and "STOPPED" in s.drain() and "0x2a" in (s.atol() or ""))
+    return all(seen), f"waiting, running x5, paused: {seen}"
+
+
+def event_limit(s):
+    if s.dynarmic:
+        return True, "not applicable on Dynarmic"
+    buf = re.search(r"0x\w+", s.tool("allocate_memory", size=0x40000))[0]
+    s.tool("trace_code", begin="0x12180000", end="0x12270000")
+    s.tool("call_symbol", 60, module_name="libc.so", symbol_name="memset", args=[buf, "0", "0x40000"])
+    r = s.tool("poll_events", 30, timeout_ms=100) or ""
+    n = r.count('"event"')
+    return n == 10000 and "were dropped" in r and "0x2a" in (s.atol() or ""), f"{n} events kept, drop reported={'were dropped' in r}"
+
+
+def failed_call(s):
+    if s.dynarmic:
+        return True, "not applicable: Dynarmic aborts on a bad access"
+    r = s.tool("call_symbol", module_name="libc.so", symbol_name="atoi", args=["0x10"]) or ""
+    return "Call FAILED" in r and "0x2a" in (s.atol() or ""), f"crash inside native code -> {r[:40]!r}"
+
+
+def schemas(s):
+    t = {x["name"]: x["inputSchema"].get("required", []) for x in s.rpc("tools/list")["result"]["tools"]}
+    want = {"call_function": ["address"], "read_memory": ["address"], "patch": ["address", "assembly"], "allocate_memory": [],
+            "find_symbol": [], "call_symbol": ["module_name", "symbol_name"], "poll_events": []}
+    return all(t[k] == v for k, v in want.items()), f"required parameters: { {k: t[k] for k in want} }"
+
+
+def arm32(s):
+    """Thumb code: numeric arguments, disassembly, patching and stepping."""
+    c = dict(module_name="libc.so")
+    call = lambda f, *a: s.tool("call_symbol", symbol_name=f, args=list(a), **c) or ""
+    seen = ["ARM32" in s.tool("check_connection"), "ret=0x2a" in call("strtol", "s:2a", "null", "10")]
+    at = s.sym("atoi")
+    seen.append(bool(at & 1) and "movs r1, #0" in s.tool("disassemble", address=hex(at), count=1))
+    if not s.dynarmic:
+        s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c)
+        seen.append("PAUSED" in call("atoi", "s:42"))
+        s.tool("poll_events", timeout_ms=2000)
+        s.tool("step_into")
+        seen.append(hex((at & ~1) + 2) in s.tool("poll_events", timeout_ms=2000))
+        s.tool("continue_execution")
+        seen.append("ret=0x2a" in s.drain())
+        s.tool("patch", address=hex(at), assembly="movs r0, #7")
+        s.tool("patch", address=hex(at + 2), assembly="bx lr")
+        seen.append("ret=0x7 " in call("atoi", "s:42"))
+    return all(seen), f"arch/args/disassemble/break/step/resume/patch: {seen}"
+
+
+def jni(s):
+    r = s.tool("call_symbol", module_name="libjnidispatch.so", symbol_name="Java_com_sun_jna_Native_getNativeVersion",
+               args=["env", "jclass:com/sun/jna/Native"]) or ""
+    return "java/lang/String: 4.0.1" in r, f"JNA getNativeVersion -> {r.strip()!r}"
+
+
+def bad_config(a):
+    """Configuration errors exit with 2, which the systemd unit does not retry."""
+    def code(lib, port, backend):
+        return subprocess.run([a.java, "-jar", a.jar, lib, port], env={**os.environ, "UNIDBG_BACKEND": backend}, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode
+    got = [code("/nonexistent.so", "1", a.backend), code(a.jar, "1", a.backend), code(a.lib, "x", a.backend), code(a.lib, "1", "x")]
+    return got == [2] * 4, f"missing library, not ELF, bad port, bad backend -> {got}"
 
 
 def null_call(s):
@@ -278,27 +372,45 @@ def main():
     ap.add_argument("--backend", choices=["unicorn2", "dynarmic"], default="unicorn2")
     ap.add_argument("--java", default="/usr/lib/jvm/java-21-openjdk-amd64/bin/java")
     ap.add_argument("--skip-pipe", action="store_true", help="skip the slowest case")
+    ap.add_argument("--jna", default="~/github/unidbg/unidbg-android/src/test/resources/example_binaries",
+                    help="upstream example_binaries directory with {arm64-v8a,armeabi-v7a}/libjnidispatch.so")
+    ap.add_argument("--only", help="comma-separated case names")
+    ap.add_argument("--jobs", type=int, default=8)
     a = ap.parse_args()
     a.jar, a.lib = os.path.abspath(a.jar), os.path.abspath(a.lib)
     cases = [catalog, call, loopback_only, web_origin, assemble_address, patch_after_run,
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
-             wide_search, leftover_stop, late_resume, sse_leak]
+             wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, sse_leak]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 
-    def run(case):
-        try:
-            with Server(a) as s:
-                ok, detail = case(s)
-                return ("OK" if ok else "DEFECT"), case.__name__, detail
-        except Exception as e:
-            return "ERROR", case.__name__, repr(e)
+    jna = lambda abi: os.path.join(os.path.expanduser(a.jna), abi, "libjnidispatch.so")
+    jobs = [(c.__name__, c, a.lib) for c in cases]
+    jobs += [("bad_config", bad_config, None), ("arm32", arm32, jna("armeabi-v7a"))]
+    jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]
 
-    with ThreadPoolExecutor(8) as pool:
-        rows = list(pool.map(run, cases))
+    if a.only:
+        jobs = [j for j in jobs if j[0] in a.only.split(",")]
+
+    def run(job):
+        name, case, lib = job
+        try:
+            if lib is None:
+                ok, detail = case(a)
+            elif not os.path.exists(lib):
+                return "SKIP", name, f"no {lib}"
+            else:
+                with Server(argparse.Namespace(**{**vars(a), "lib": lib})) as s:
+                    ok, detail = case(s)
+            return ("OK" if ok else "DEFECT"), name, detail
+        except Exception as e:
+            return "ERROR", name, repr(e)
+
+    with ThreadPoolExecutor(a.jobs) as pool:
+        rows = list(pool.map(run, jobs))
     for r in rows:
         print("%-7s %-18s %s" % r)
-    sys.exit(sum(r[0] != "OK" for r in rows))
+    sys.exit(sum(r[0] not in ("OK", "SKIP") for r in rows))
 
 
 if __name__ == "__main__":

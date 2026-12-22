@@ -23,6 +23,9 @@ import com.github.unidbg.unwind.Frame;
 import com.github.unidbg.unwind.Unwinder;
 import com.github.zhkl0228.demumble.DemanglerFactory;
 import com.github.unidbg.arm.AbstractARMDebugger;
+import com.github.unidbg.signal.SignalTask;
+import com.github.unidbg.thread.Task;
+import com.github.unidbg.thread.Waiter;
 import com.github.zhkl0228.demumble.GccDemangler;
 import keystone.Keystone;
 import keystone.KeystoneArchitecture;
@@ -41,6 +44,9 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
+import java.util.function.LongFunction;
+import java.util.regex.Pattern;
 
 public class McpTools {
 
@@ -72,6 +78,25 @@ public class McpTools {
         customTools.add(new CustomTool(name, description, paramNames));
     }
 
+    private String extraArgHelp = "";
+    private Function<String, Object> extraArgs = arg -> null;
+    private LongFunction<String> describeResult = value -> null;
+
+    /**
+     * Lets the host add call argument forms that need more than the emulator, such as JNI handles.
+     * @param args returns the value for an argument string, or null if it is not one of the added forms
+     * @param result returns a description of a return value, or null
+     */
+    public void setCallExtension(String help, Function<String, Object> args, LongFunction<String> result) {
+        extraArgHelp = help;
+        extraArgs = args;
+        describeResult = result;
+    }
+
+    String getExtraArgHelp() {
+        return extraArgHelp;
+    }
+
     public JSONArray getToolSchemas() {
         JSONArray tools = new JSONArray();
         tools.add(toolSchema("check_connection", "Check emulator status: architecture, backend, mode, state, modules. Call first."));
@@ -100,13 +125,13 @@ public class McpTools {
                 param("value", "string", "Hex value to write")));
 
         tools.add(toolSchema("disassemble", "Disassemble instructions at address. Branch targets auto-annotated with symbol names.",
-                param("address", "string", "Hex address"),
+                param("address", "string", "Hex address. 32-bit: odd = Thumb"),
                 param("count", "integer", "Number of instructions, default 10")));
         tools.add(toolSchema("assemble", "Assemble instruction text to machine code hex (does not write to memory)",
                 param("assembly", "string", "Assembly instruction text, e.g. 'mov x0, #1'"),
                 param("address", "string", "Hex address for PC-relative encoding, default 0")));
         tools.add(toolSchema("patch", "Assemble instruction and write to memory at address",
-                param("address", "string", "Hex address to patch"),
+                param("address", "string", "Hex address to patch. 32-bit: odd = Thumb"),
                 param("assembly", "string", "Assembly instruction text")));
         tools.add(toolSchema("add_breakpoint", "Add breakpoint at address.",
                 param("address", "string", "Hex address"),
@@ -123,6 +148,7 @@ public class McpTools {
                 param("offset", "string", "Hex offset, e.g. 0x1234"),
                 param("temporary", "boolean", "Auto-remove after first hit. Default false.")));
         tools.add(toolSchema("continue_execution", "Resume execution from current PC."));
+        tools.add(toolSchema("stop_execution", "End the current call_function/call_symbol, whether it is running, paused or waiting. The call then ends with a STOPPED result."));
         tools.add(toolSchema("step_over", "Step over current instruction (skip function calls)."));
         tools.add(toolSchema("step_into", "Execute N instructions then stop.",
                 param("count", "integer", "Number of instructions. Default 1.")));
@@ -184,7 +210,7 @@ public class McpTools {
                 param("filter", "string", "Optional. Case-insensitive name filter.")));
         tools.add(toolSchema("get_threads", "List all threads/tasks with IDs and status."));
         tools.add(toolSchema("allocate_memory", "Allocate RW memory. See instructions for malloc vs mmap strategy.",
-                param("size", "integer", "Bytes to allocate (or inferred from data)"),
+                param("size", "integer", "Bytes to allocate. Optional if data is given."),
                 param("data", "string", "Optional. Hex bytes to fill immediately."),
                 param("runtime", "boolean", "Optional. true=mmap, false=malloc. Auto-selected based on state.")));
         tools.add(toolSchema("free_memory", "Free memory allocated via allocate_memory.",
@@ -238,6 +264,54 @@ public class McpTools {
 
     boolean isRunning() {
         return emulator.isRunning();
+    }
+
+    private volatile boolean calling;
+
+    boolean isCalling() {
+        return calling;
+    }
+
+    void stopEmulation() {
+        emulator.getBackend().emu_stop();
+    }
+
+    /** The main thread is blocked in a wait that nothing will end: make its next dispatch fail. */
+    void abortWait() {
+        for (Task task : emulator.getThreadDispatcher().getTaskList().toArray(new Task[0])) {
+            if (task != null && task.isMainThread()) {
+                task.setWaiter(emulator, new Waiter() {
+                    @Override
+                    public boolean canDispatch() {
+                        return true;
+                    }
+
+                    @Override
+                    public void onContinueRun(Emulator<?> emulator) {
+                        throw new IllegalStateException("stopped while waiting");
+                    }
+
+                    @Override
+                    public void onSignal(SignalTask task) {
+                    }
+                });
+            }
+        }
+    }
+
+    /** A call that ended with an exception leaves its task behind, which a later call would then resume. */
+    private void dropMainTasks() {
+        emulator.getThreadDispatcher().getTaskList().removeIf(task -> {
+            if (task.isMainThread()) {
+                task.destroy(emulator);
+                return true;
+            }
+            return false;
+        });
+    }
+
+    private JSONObject stoppedResult() {
+        return textResult("STOPPED by stop_execution at 0x" + Long.toHexString(readPc()) + ". There is no return value.");
     }
 
     JSONObject describeStop() {
@@ -332,6 +406,7 @@ public class McpTools {
     private boolean isExecutionTool(String name) {
         if ("continue_execution".equals(name)) return true;
         if ("step_over".equals(name)) return true;
+        if ("stop_execution".equals(name)) return true;
         if ("step_into".equals(name)) return true;
         if ("step_out".equals(name)) return true;
         if ("next_block".equals(name)) return true;
@@ -364,6 +439,7 @@ public class McpTools {
             case "list_breakpoints": return listBreakpoints();
             case "continue_execution": return continueExecution();
             case "step_over": return stepOver();
+            case "stop_execution": return server.stopCall();
             case "step_into": return stepInto(args);
             case "step_out": return stepOut();
             case "next_block": return nextBlock();
@@ -762,8 +838,9 @@ public class McpTools {
         if (sizeError != null) return sizeError;
         try {
             int size = count * 4;
+            boolean thumb = isThumbAt(address);
+            address = codeAddress(address);
             byte[] code = emulator.getBackend().mem_read(address, size);
-            boolean thumb = emulator.is32Bit() && ARM.isThumb(emulator.getBackend());
             Instruction[] insns = emulator.disassemble(address, code, thumb, count);
             Memory memory = emulator.getMemory();
             GccDemangler demangler = DemanglerFactory.createDemangler();
@@ -835,9 +912,10 @@ public class McpTools {
 
     private JSONObject assemble(JSONObject args) {
         String assembly = args.getString("assembly");
-        try (Keystone keystone = createKeystone()) {
+        long address = parseAddress(args.getString("address"));
+        try (Keystone keystone = createKeystone(isThumbAt(address))) {
             // LOCAL UB-04: the address matters for PC-relative instructions
-            KeystoneEncoded encoded = keystone.assemble(assembly, (int) parseAddress(args.getString("address")));
+            KeystoneEncoded encoded = keystone.assemble(assembly, (int) codeAddress(address));
             byte[] code = encoded.getMachineCode();
             return textResult("Machine code: " + Hex.encodeHexString(code) + " (" + code.length + " bytes)");
         } catch (Exception e) {
@@ -848,9 +926,10 @@ public class McpTools {
     private JSONObject patch(JSONObject args) {
         long address = parseAddress(args.getString("address"));
         String assembly = args.getString("assembly");
-        try (Keystone keystone = createKeystone()) {
+        try (Keystone keystone = createKeystone(isThumbAt(address))) {
             // LOCAL UB-04: the address matters for PC-relative instructions
-            KeystoneEncoded encoded = keystone.assemble(assembly, (int) parseAddress(args.getString("address")));
+            address = codeAddress(address);
+            KeystoneEncoded encoded = keystone.assemble(assembly, (int) address);
             byte[] code = encoded.getMachineCode();
             emulator.getBackend().mem_write(address, code);
             return textResult("Patched " + code.length + " bytes at 0x" + Long.toHexString(address) +
@@ -1093,6 +1172,7 @@ public class McpTools {
     private JSONObject pollEvents(JSONObject args) {
         long timeoutMs = args.containsKey("timeout_ms") ? args.getLongValue("timeout_ms") : 10000;
         java.util.List<JSONObject> events = server.pollEvents(timeoutMs);
+        long dropped = server.takeDroppedEvents();
         if (events.isEmpty()) {
             return textResult("No events received within timeout.");
         }
@@ -1100,6 +1180,9 @@ public class McpTools {
         sb.append(String.format("%d event(s):%n", events.size()));
         for (JSONObject event : events) {
             sb.append(event.toJSONString()).append('\n');
+        }
+        if (dropped > 0) {
+            sb.append(dropped).append(" later trace event(s) were dropped because the queue was full. Trace a smaller range.\n");
         }
         return textResult(sb.toString());
     }
@@ -1596,9 +1679,20 @@ public class McpTools {
         }
 
         try {
+            calling = true;
             Number result = Module.emulateFunction(emulator, address, funcArgs);
-            long retVal = result.longValue();
+            if (server.isStopRequested()) {
+                return stoppedResult();
+            }
+            if (result instanceof Integer) { // LOCAL UB-16: registers are read as Long; the int -1 means that emulation failed
+                return errorResult("Call FAILED: the emulated code raised an exception at 0x" + Long.toHexString(readPc()) +
+                        ", for example a bad memory access or an unimplemented JNI function. The server log has the details.");
+            }
+            long retVal = emulator.is64Bit() ? result.longValue() : result.longValue() & 0xffffffffL; // else R1:R0
             sb.append("ret=0x").append(Long.toHexString(retVal));
+            if (emulator.is32Bit()) {
+                sb.append(" r1=0x").append(Long.toHexString(result.longValue() >>> 32));
+            }
             if (retVal != 0 && retVal < 0x100000) {
                 sb.append(" (").append(retVal).append(')');
             }
@@ -1624,9 +1718,16 @@ public class McpTools {
                 } catch (Exception ignored) {
                 }
             }
+            String description = describeResult.apply(retVal);
+            if (description != null) {
+                sb.append(' ').append(description);
+            }
             sb.append('\n');
             return textResult(sb.toString());
         } catch (Exception e) {
+            if (server.isStopRequested()) {
+                return stoppedResult();
+            }
             sb.append("\nCall FAILED: ").append(e.getClass().getName()).append(": ").append(exMsg(e)).append('\n');
             Throwable cause = e.getCause();
             if (cause != null) {
@@ -1634,8 +1735,10 @@ public class McpTools {
             }
             return errorResult(sb.toString());
         } finally {
+            calling = false;
             stopTraces();
             clearPendingStops();
+            dropMainTasks();
         }
     }
 
@@ -1674,13 +1777,32 @@ public class McpTools {
         if (argStr == null || "null".equalsIgnoreCase(argStr)) {
             return null;
         }
+        if (argStr.startsWith("l:")) {
+            return parseAddress(argStr.substring(2));
+        }
+        Object extra = extraArgs.apply(argStr);
+        if (extra != null) {
+            return registerSized(extra);
+        }
         if (argStr.startsWith("s:")) {
             return argStr.substring(2);
         }
         if (argStr.startsWith("b:")) {
             return Hex.decodeHex(argStr.substring(2).toCharArray());
         }
-        return parseAddress(argStr);
+        return registerSized(parseAddress(argStr));
+    }
+
+    /** LOCAL UB-17: on 32-bit a Long argument takes two registers, which shifts all the following ones. */
+    private Object registerSized(Object value) {
+        if (!(value instanceof Long) || emulator.is64Bit()) {
+            return value;
+        }
+        long number = (Long) value;
+        if (number >>> 32 != 0) {
+            throw new IllegalArgumentException("does not fit a 32-bit register; use l:HEX for a 64-bit parameter");
+        }
+        return (int) number;
     }
 
     private JSONObject listModules(JSONObject args) {
@@ -2067,11 +2189,22 @@ public class McpTools {
         return UnicornConst.UC_PROT_WRITE;
     }
 
-    private Keystone createKeystone() {
+    /**
+     * LOCAL UB-15: the CPU mode says nothing about code elsewhere, or about anything while no call is
+     * active. An odd address means Thumb; an even one means the current mode while paused, else ARM.
+     */
+    private boolean isThumbAt(long address) {
+        return emulator.is32Bit() && ((address & 1) != 0 || emulator.isRunning() && ARM.isThumb(emulator.getBackend()));
+    }
+
+    private long codeAddress(long address) {
+        return emulator.is32Bit() ? address & 0xfffffffeL : address;
+    }
+
+    private Keystone createKeystone(boolean thumb) {
         if (emulator.is64Bit()) {
             return new Keystone(KeystoneArchitecture.Arm64, KeystoneMode.LittleEndian);
         } else {
-            boolean thumb = ARM.isThumb(emulator.getBackend());
             return new Keystone(KeystoneArchitecture.Arm, thumb ? KeystoneMode.ArmThumb : KeystoneMode.Arm);
         }
     }
@@ -2185,15 +2318,24 @@ public class McpTools {
         inputSchema.put("type", "object");
         if (params.length > 0) {
             JSONObject properties = new JSONObject(true);
+            JSONArray required = new JSONArray();
             for (JSONObject p : params) {
+                if (!OPTIONAL_PARAM.matcher(p.getString("description")).find()) {
+                    required.add(p.getString("_name"));
+                }
                 properties.put(p.getString("_name"), p);
                 p.remove("_name");
             }
             inputSchema.put("properties", properties);
+            if (!required.isEmpty()) {
+                inputSchema.put("required", required);
+            }
         }
         schema.put("inputSchema", inputSchema);
         return schema;
     }
+
+    private static final Pattern OPTIONAL_PARAM = Pattern.compile("(?i)\\b(optional|default)\\b");
 
     private static void putModuleInfo(JSONObject event, Emulator<?> emu, long address) {
         Module module = emu.getMemory().findModuleByAddress(address);
@@ -2236,7 +2378,7 @@ public class McpTools {
         JSONObject items = new JSONObject(true);
         items.put("type", "string");
         p.put("items", items);
-        p.put("description", "Args array, format in instructions.");
+        p.put("description", "Optional. Args array, format in instructions.");
         return p;
     }
 

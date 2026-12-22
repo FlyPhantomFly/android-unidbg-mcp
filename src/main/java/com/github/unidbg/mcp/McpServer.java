@@ -23,6 +23,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
+import java.util.function.LongFunction;
 
 public class McpServer {
 
@@ -119,6 +121,8 @@ public class McpServer {
         boolean started;
         /** The caller already got an interim reply; deliver the real result as a call_completed event. */
         boolean detached;
+        boolean finished;
+        volatile boolean stopRequested;
 
         Operation(Callable<JSONObject> body) {
             this.body = body;
@@ -138,6 +142,7 @@ public class McpServer {
     // that tools still work while an operation is paused at a breakpoint.
     private final BlockingQueue<Operation> operations = new LinkedBlockingQueue<>();
     private volatile Operation activeOperation;
+    private volatile Operation outermostOperation;
 
     /**
      * Execute an operation on the debugger thread (required for backend operations like hardware breakpoints).
@@ -157,7 +162,7 @@ public class McpServer {
             // No effect if the operation finished while we were timing out: join() then gives its result.
             synchronized (operation) {
                 if (operation.detach(McpTools.textResult("STILL RUNNING after " + OPERATION_TIMEOUT_SECONDS +
-                        "s. The result will arrive as a call_completed event via poll_events."))) {
+                        "s. The result will arrive as a call_completed event via poll_events. stop_execution ends the call."))) {
                     debugIdle = false; // refuse other tools; completion sets it back
                 }
             }
@@ -238,6 +243,9 @@ public class McpServer {
                 operation.started = true;
             }
             activeOperation = operation;
+            if (outer == null) {
+                outermostOperation = operation;
+            }
             JSONObject result;
             try {
                 result = operation.body.call();
@@ -249,6 +257,7 @@ public class McpServer {
             boolean detached;
             synchronized (operation) {
                 detached = operation.detached;
+                operation.finished = true;
                 if (outer == null) {
                     debugIdle = true;
                 }
@@ -263,7 +272,67 @@ public class McpServer {
         }
     }
 
+    /** LOCAL UB-13: end the native call in progress, whether it is running, paused or waiting. */
+    public JSONObject stopCall() {
+        Operation call = outermostOperation;
+        if (call == null || !mcpTools.isCalling()) {
+            return McpTools.errorResult("No call is in progress.");
+        }
+        call.stopRequested = true;
+        long start = System.nanoTime(), lastRunning = start;
+        while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5)) {
+            synchronized (call) { // a stop sent after the call has ended could hit the next one
+                if (call.finished) {
+                    return McpTools.textResult("Stopped. The call ends with a STOPPED result.");
+                }
+                if (mcpTools.isRunning()) {
+                    lastRunning = System.nanoTime();
+                    mcpTools.stopEmulation();
+                }
+            }
+            if (isPaused()) {
+                resume("stop");
+            } else if (System.nanoTime() - lastRunning > TimeUnit.MILLISECONDS.toNanos(300)) {
+                mcpTools.abortWait();
+            }
+        }
+        return McpTools.errorResult("The call did not stop. The Dynarmic backend cannot interrupt looping native code; restart the server.");
+    }
+
+    /** Only a debugger loop runs queued operations, so one that runs during a call proves that the call is paused. */
+    private boolean isPaused() {
+        Operation ping = new Operation(() -> mcpTools.isRunning() ? McpTools.textResult("") : McpTools.errorResult(""));
+        operations.add(ping);
+        wakeDebugger();
+        try {
+            return !ping.reply.get(100, TimeUnit.MILLISECONDS).containsKey("isError");
+        } catch (TimeoutException e) {
+            operations.remove(ping);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException ignored) {
+        }
+        return false;
+    }
+
+    boolean isStopRequested() {
+        Operation call = outermostOperation;
+        return call != null && call.stopRequested;
+    }
+
+    /** LOCAL UB-14: trace events beyond this are counted, not kept, until the client polls. */
+    private static final int MAX_QUEUED_TRACE_EVENTS = 10000;
+    private final AtomicLong droppedEvents = new AtomicLong();
+
+    long takeDroppedEvents() {
+        return droppedEvents.getAndSet(0);
+    }
+
     public void queueEvent(JSONObject event) {
+        if (event.getString("event").startsWith("trace_") && eventQueue.size() >= MAX_QUEUED_TRACE_EVENTS) {
+            droppedEvents.incrementAndGet();
+            return;
+        }
         if ("breakpoint_hit".equals(event.getString("event"))) {
             debugIdle = true;
             Operation paused = activeOperation;
@@ -508,13 +577,15 @@ public class McpServer {
                 "2. Custom tools (DebugRunnable): repeatable execution, set bp/trace BEFORE calling custom tool, poll_events after.\n\n" +
                 "## Execution Flow\n" +
                 "call_function/call_symbol return the result. If they reply PAUSED (breakpoint) or STILL RUNNING, the result arrives later as a call_completed event.\n" +
-                "While paused: inspect, then continue_execution or a step tool, then poll_events for breakpoint_hit or call_completed.\n\n" +
+                "While paused: inspect, then continue_execution or a step tool, then poll_events for breakpoint_hit or call_completed.\n" +
+                "stop_execution ends a call that is paused, waiting or never returns.\n\n" +
                 "## call_function/call_symbol Arg Format\n" +
                 "Args array elements MUST be strings:\n" +
                 "- Hex integer: \"0x1234\" or \"1234\" (BOTH parsed as hex. \"128\"=0x128=296 decimal)\n" +
+                "- 64-bit integer (long long, jlong) on a 32-bit target: \"l:0x1234\"\n" +
                 "- C string: \"s:hello world\" (auto-allocated)\n" +
                 "- Byte array: \"b:48656c6c6f\" (hex-encoded, auto-allocated)\n" +
-                "- Null: \"null\"\n\n" +
+                "- Null: \"null\"\n" + mcpTools.getExtraArgHelp() + "\n" +
                 "## Backend Capabilities\n" +
                 "- Unicorn/Unicorn2: FULL (all tools)\n" +
                 "- Hypervisor: PARTIAL (limited hw breakpoints, 1 code trace, no next_block/step_until_mnemonic)\n" +
@@ -571,6 +642,10 @@ public class McpServer {
         exchange.sendResponseHeaders(code, bytes.length);
         exchange.getResponseBody().write(bytes);
         exchange.close();
+    }
+
+    public void setCallExtension(String help, Function<String, Object> args, LongFunction<String> result) {
+        mcpTools.setCallExtension(help, args, result);
     }
 
     public void setDebugIdle(boolean idle) {
