@@ -183,7 +183,7 @@ returns `ret=1.4142135623730951`.
 
 There are 44. Addresses are hex strings, sizes and counts are integers, and
 parameters in *italics* are optional. A parameter the tool does not know is
-refused with a list of those it takes.
+refused with a list of those it takes, and so is a value of the wrong type.
 
 ### Status
 
@@ -235,9 +235,10 @@ the call. `break_on` pauses at that address.
 For anything longer than a few thousand instructions, use `trace_to_file`. The
 result of the call then ends with the path of the file, the number of
 instructions and the code that ran most. The format is `text`, or `ktr` for
-KernelTrace's viewer Cortex (64-bit, whole
-modules only). A text trace takes about 100 bytes per instruction. The server
-never deletes these files.
+KernelTrace's viewer Cortex (64-bit, whole modules only). A text trace takes 100
+to 150 bytes per instruction, a `ktr` trace about 45. The server never deletes
+these files. They go to the temporary directory, which many systems keep in
+memory: for long traces, set `UNIDBG_TRACE_DIR` to a directory on disk.
 
 ### Modules and symbols
 
@@ -303,9 +304,14 @@ Dynarmic has a few more catches:
 - Native code that uses a bad address, such as `strlen(NULL)`, can take down the
   whole server. `call_function` itself refuses addresses that are not code.
 - An endless loop cannot be stopped. Restart the server.
+- An instruction that Dynarmic cannot run pauses the call for good. You can still
+  read memory and registers, but the only way on is to restart the server.
 
 On either backend:
 
+- A call that is stopped or crashes while it holds a lock leaves it locked. The
+  usual case is a stop inside `malloc`. Later calls that need the lock fail with
+  "waits for a lock that nothing can release" until you restart the server.
 - On 64-bit targets, a call takes at most 8 floating-point arguments.
 - On 32-bit targets, `D16` to `D31` cannot be read or set. On Dynarmic, no
   floating-point register can; arguments and results work.
@@ -316,7 +322,7 @@ On either backend:
 - Java methods that unidbg doesn't implement make the call fail. If `JNI_OnLoad`
   needs one, the server still starts, but logs a warning.
 - At most 10,000 trace events are kept until you poll. The rest are dropped, and
-  `poll_events` tells you how many. Trace one function, not a whole library.
+  `poll_events` tells you how many. Trace one function, or use `trace_to_file`.
 - Several clients can share a server, but they share one emulator too. They see
   each other's breakpoints and patches, and an event goes to whoever polls first.
 - Restarting the server resets everything, including patches.

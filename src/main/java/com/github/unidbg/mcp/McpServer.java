@@ -94,6 +94,7 @@ public class McpServer {
     }
 
     public void stop() {
+        mcpTools.closeTraceFile();
         for (McpSession session : sessions.values()) {
             session.close();
         }
@@ -138,8 +139,8 @@ public class McpServer {
         final CompletableFuture<JSONObject> reply = new CompletableFuture<>();
         boolean started;
         /** The caller already got an interim reply; deliver the real result as a call_completed event. */
-        boolean detached;
-        boolean finished;
+        volatile boolean detached;
+        volatile boolean finished;
         volatile boolean stopRequested;
 
         Operation(Callable<JSONObject> body) {
@@ -168,7 +169,43 @@ public class McpServer {
      * result then arrives as a call_completed event.
      */
     public JSONObject runOnDebuggerThread(Callable<JSONObject> body) {
+        return runOnDebuggerThread(new Operation(body));
+    }
+
+    private static final long ABANDON_CHECK_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
+
+    /**
+     * LOCAL UB-30: runs a native call. If its client gives up on it, the result becomes a call_completed event, as for a call that
+     * outlives the timeout: it cannot be had again without another call.
+     */
+    JSONObject runCall(Callable<JSONObject> body) {
+        Caller caller = currentCaller.get();
+        if (caller == null) {
+            return runOnDebuggerThread(body);
+        }
         Operation operation = new Operation(body);
+        long start = System.nanoTime();
+        waitingCallers.add(caller);
+        try {
+            JSONObject result = runOnDebuggerThread(operation);
+            // The check takes a few milliseconds, and nobody gives up on a call that takes less than that
+            if (System.nanoTime() - start > ABANDON_CHECK_NANOS && operation.finished && !operation.detached && caller.hasLeft()) {
+                queueCompleted(result);
+            }
+            return result;
+        } finally {
+            waitingCallers.remove(caller);
+        }
+    }
+
+    private void queueCompleted(JSONObject result) {
+        JSONObject event = new JSONObject(true);
+        event.put("event", "call_completed");
+        event.put("result", result);
+        queueEvent(event);
+    }
+
+    private JSONObject runOnDebuggerThread(Operation operation) {
         operations.add(operation);
         wakeDebugger();
         try {
@@ -261,7 +298,7 @@ public class McpServer {
             try {
                 result = operation.body.call();
             } catch (Throwable t) { // LOCAL UB-01: an Error must not leave the caller waiting
-                result = McpTools.errorResult("Operation failed: " + t);
+                result = McpTools.errorResult("Operation failed: " + (t instanceof IllegalArgumentException && t.getMessage() != null ? t.getMessage() : t));
             } finally {
                 activeOperation = outer;
             }
@@ -275,10 +312,7 @@ public class McpServer {
                 operation.reply.complete(result);
             }
             if (detached) {
-                JSONObject event = new JSONObject(true);
-                event.put("event", "call_completed");
-                event.put("result", result);
-                queueEvent(event);
+                queueCompleted(result);
             }
         }
     }
@@ -288,6 +322,9 @@ public class McpServer {
         Operation call = outermostOperation;
         if (call == null || !mcpTools.isCalling()) {
             return McpTools.errorResult("No call is in progress.");
+        }
+        if (stuck) {
+            return McpTools.errorResult(STUCK);
         }
         call.stopRequested = true;
         long start = System.nanoTime(), lastRunning = start;
@@ -347,6 +384,18 @@ public class McpServer {
         return call != null && call.stopRequested;
     }
 
+    /**
+     * LOCAL UB-31: Dynarmic's native code reports an instruction it cannot run and then aborts the process, whatever we do. We
+     * only have the time until we return to it, so never do: the state can still be read, and the client decides when to restart.
+     */
+    static final String STUCK = "Dynarmic cannot run the instruction at this address, and going on or stopping here would end the server. " +
+            "Read what you need, then restart the server. The Unicorn2 backend can stop such a call.";
+    private volatile boolean stuck;
+
+    boolean isStuck() {
+        return stuck;
+    }
+
     /** LOCAL UB-14: trace events beyond this are counted, not kept, until the client polls. */
     private static final int MAX_QUEUED_TRACE_EVENTS = 10000;
     private final AtomicLong droppedEvents = new AtomicLong();
@@ -361,6 +410,10 @@ public class McpServer {
             return;
         }
         Operation paused = "breakpoint_hit".equals(event.getString("event")) ? activeOperation : null;
+        if (paused != null && mcpTools.isDynarmicAborting()) {
+            stuck = true;
+            event.put("note", STUCK);
+        }
         if (paused == null) {
             addEvent(event);
             return;
@@ -369,8 +422,8 @@ public class McpServer {
             addEvent(event); // before the reply, or a client that polls at once would miss it
             stopCount++;
             debugIdle = true;
-            paused.detach(McpTools.textResult("PAUSED at " + event.getString("pc") +
-                    " before returning. Inspect state, then continue_execution; the result will arrive as a call_completed event via poll_events."));
+            paused.detach(McpTools.textResult("PAUSED at " + event.getString("pc") + " before returning. " + (stuck ? STUCK :
+                    "Inspect state, then continue_execution; the result will arrive as a call_completed event via poll_events.")));
         }
     }
 
@@ -380,7 +433,7 @@ public class McpServer {
 
     /**
      * LOCAL UB-27: the client behind a request. One that gave up on poll_events must not take events any more: they
-     * would be lost. It either says so (notifications/cancelled) or just closes the connection.
+     * would be lost, as would the result of a call. It either says so (notifications/cancelled) or just closes the connection.
      */
     private abstract static class Caller {
         final McpSession session;
@@ -414,7 +467,7 @@ public class McpServer {
 
     private static final long CALLER_CHECK_MS = 1000;
     private final ThreadLocal<Caller> currentCaller = new ThreadLocal<>();
-    private final Set<Caller> pollingCallers = ConcurrentHashMap.newKeySet();
+    private final Set<Caller> waitingCallers = ConcurrentHashMap.newKeySet();
 
     public List<JSONObject> pollEvents(long timeoutMs, int maxEvents) {
         List<JSONObject> events = new ArrayList<>();
@@ -423,7 +476,7 @@ public class McpServer {
         }
         Caller caller = currentCaller.get();
         if (caller != null) {
-            pollingCallers.add(caller);
+            waitingCallers.add(caller);
         }
         long start = System.nanoTime();
         try {
@@ -446,7 +499,7 @@ public class McpServer {
             Thread.currentThread().interrupt();
         } finally {
             if (caller != null) {
-                pollingCallers.remove(caller);
+                waitingCallers.remove(caller);
             }
         }
         return events;
@@ -459,13 +512,16 @@ public class McpServer {
         }
     }
 
-    /** A request id is unique for one client only. If this ends another client's poll, that client just polls again. */
-    private void cancelPoll(Object params, McpSession session) {
+    /**
+     * A request id is unique for one client only. If this ends another client's poll, that client just polls again; if it hits
+     * another client's call, that client gets the reply all the same. The call itself goes on: stop_execution ends it.
+     */
+    private void cancelRequest(Object params, McpSession session) {
         Object id = params instanceof JSONObject ? ((JSONObject) params).get("requestId") : null;
         if (id == null) {
             return;
         }
-        for (Caller caller : pollingCallers) {
+        for (Caller caller : waitingCallers) {
             if (caller.session == session && id.toString().equals(caller.requestId)) {
                 caller.cancelled = true;
             }
@@ -553,7 +609,7 @@ public class McpServer {
         if (rpcMethod != null && rpcMethod.startsWith("notifications/")) {
             log.debug("[MCP] notification: {}", rpcMethod);
             if ("notifications/cancelled".equals(rpcMethod)) {
-                cancelPoll(request.get("params"), null);
+                cancelRequest(request.get("params"), null);
             }
             exchange.sendResponseHeaders(202, -1);
             exchange.close();
@@ -633,7 +689,7 @@ public class McpServer {
         Object id = request.get("id");
 
         if ("notifications/cancelled".equals(method)) {
-            cancelPoll(request.get("params"), session);
+            cancelRequest(request.get("params"), session);
         }
         if (method != null && method.startsWith("notifications/")) {
             return;

@@ -20,6 +20,7 @@ ss -tnH state close-wait 'sport = :9239' | wc -l     # leaked SSE clients
 | Symptom | Cause | Action |
 |---|---|---|
 | `check_connection` answers, every other tool hangs | A looping function on Dynarmic (on Unicorn2 use `stop_execution`); on builds without the local fixes, also a breakpoint or ~820 queued calls | Restart the slot |
+| Calls fail with "waits for a lock that nothing can release" | A call was stopped or crashed while it held a lock | Restart the slot |
 | `CLOSE-WAIT` count keeps growing | A build without the local fixes: disconnected clients are never reaped | Update the slot |
 | Unit is `failed` with exit code 2 | Bad config: missing or invalid library, port or backend. The journal names it | Fix the slot config, then start the unit |
 | `Address already in use` | A second instance on that port | Find it with `ss -ltnp`; do not kill a process you did not start |
@@ -31,7 +32,7 @@ ss -tnH state close-wait 'sport = :9239' | wc -l     # leaked SSE clients
 ## Retarget or add a slot
 
 1. `file target.so`: it must be an ARM or ARM aarch64 ELF; the word size is detected. Loading it executes `JNI_OnLoad`.
-2. Edit or create `slot-N.conf` with an unused port.
+2. Edit or create `slot-N.conf` with an unused port. For long traces, add `UNIDBG_TRACE_DIR=/a/directory/on/disk`: the default is `/tmp`, which may be in memory.
 3. `systemctl --user restart unidbg-mcp@N.service` (or `enable --now` for a new slot).
 4. Check the journal for `loaded <path> at 0x...` and `listening on ...`.
 5. Register a new slot in **both** clients: `~/.config/opencode/opencode.json` and `~/.claude/mcp/<name>.json`, each running `npx -y mcp-remote http://127.0.0.1:PORT/sse`.

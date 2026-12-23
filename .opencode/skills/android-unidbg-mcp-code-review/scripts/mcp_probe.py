@@ -448,8 +448,8 @@ def stop_call(s):
             stopped = "Stopped" in (s.tool("stop_execution", 15) or "")
             return stopped and "STOPPED" in (call.result() or "") and "0x2a" in (s.atol() or "")
 
-    s.tool("call_symbol", symbol_name="pthread_mutex_lock", args=[buf], **c)
-    seen.append(stop_during("call_symbol", symbol_name="pthread_mutex_lock", args=[buf], **c))  # deadlock
+    s.tool("write_memory", address=buf, hex_bytes="ffffff7f" + "00" * 12)  # a time limit in 2038
+    seen.append(stop_during("call_symbol", symbol_name="sem_timedwait", args=[hex(int(buf, 16) + 32), buf], **c))
     at = s.sym("getpid")
     s.tool("patch", address=hex(at), assembly="b #" + hex(at))
     if s.dynarmic:
@@ -952,7 +952,7 @@ def pointer_depth(s):
     s.tool("write_memory", address=at, hex_bytes=int(at, 16).to_bytes(width, "little").hex())
     refused = [s.tool("read_pointer", 4, address=at, depth=d) for d in (257, 2000000, -1, 1 << 32)]
     r = s.tool("read_pointer", address=at, depth=256) or ""
-    ok = all(x and "between 0 and 256" in x for x in refused) and "[256]" in r and "[1]" in s.tool("read_pointer", address=at)
+    ok = all(x and "must be" in x and "between" in x for x in refused) and "[256]" in r and "[1]" in s.tool("read_pointer", address=at)
     return ok, f"{refused[1]!r}, 256 levels={'[256]' in r}"
 
 
@@ -1018,6 +1018,181 @@ def abandoned_poll(s):
     return all(got.values()) and early == [False], f"event kept: {got}"
 
 
+def lock_left(s):
+    """A call stopped inside malloc leaves a lock behind. A later call that needs it must end with the reason, not hang."""
+    c = dict(module_name="libc.so")
+    dup = lambda: s.tool("call_symbol", 6, symbol_name="strdup", args=["s:" + "x" * 3000], **c) or "hangs"
+    buf = re.search(r"0x\w+", s.tool("allocate_memory", size=64, data="00" * 64, runtime=True))[0]
+    unlock = s.sym("pthread_mutex_unlock")
+    s.tool("add_breakpoint", address=hex(unlock))
+    seen = ["PAUSED" in dup()]
+    seen.append("Stopped" in s.tool("stop_execution") and "stays locked" in s.drain())
+    s.tool("remove_breakpoint", address=hex(unlock & ~1))
+    seen += ["nothing can release" in dup() for _ in range(2)]
+    seen.append("0x2a" in (s.atol() or "") and "mmap" in (s.tool("allocate_memory", size=3000, runtime=True) or ""))
+    lock = lambda: s.tool("call_symbol", 6, symbol_name="pthread_mutex_lock", args=[buf], **c) or "hangs"
+    seen.append("ret=0x0" in lock() and "nothing can release" in lock())
+    # Waits with a time limit are no deadlock.
+    s.tool("write_memory", address=buf, hex_bytes=int(time.time() + 2).to_bytes(8, "little").hex() + "00" * 8 if s.sym("atol") % 2 == 0 else
+           int(time.time() + 2).to_bytes(4, "little").hex() + "00" * 4)
+    r = s.tool("call_symbol", symbol_name="sem_timedwait", args=[hex(int(buf, 16) + 32), buf], **c) or ""
+    seen.append("ret=0xffffffff" in r)
+    return all(seen), f"paused/stopped/reported twice/rest works/own deadlock/timed wait ends: {seen}"
+
+
+def abandoned_call(s):
+    """The result of a call whose client left must become an event, and one whose client stayed must not."""
+    c = dict(module_name="libc.so")
+    post = lambda method, params, id=None: json.dumps({"jsonrpc": "2.0", "method": method, "params": params, **({"id": id} if id else {})}).encode()
+    http = lambda data: urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{s.port}/sse", data, {"Content-Type": "application/json"}), timeout=25)
+    buf = re.search(r"0x\w+", s.tool("allocate_memory", size=64, data="00" * 64))[0]
+    call = {"name": "call_symbol", "arguments": dict(symbol_name="sem_timedwait", args=[hex(int(buf, 16) + 32), buf], **c)}
+
+    def limit():
+        s.tool("write_memory", address=buf, hex_bytes=int(time.time() + 2).to_bytes(8 if s.sym("atol") % 2 == 0 else 4, "little").hex() + "00" * 8)
+
+    limit()
+    data = post("tools/call", call, 7)
+    with socket.create_connection(("127.0.0.1", s.port)) as conn:
+        conn.sendall(b"POST /sse HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
+        time.sleep(0.2)
+    got = {"closed": s.drain().count("call_completed") == 1}
+    limit()
+    with ThreadPoolExecutor(1) as pool:
+        f = pool.submit(lambda: http(post("tools/call", call, 8)).read())
+        time.sleep(0.3)
+        http(post("notifications/cancelled", {"requestId": 8}))
+        f.result()
+    got["cancelled"] = s.drain().count("call_completed") == 1
+    limit()
+    reply = json.load(http(post("tools/call", call, 9)))["result"]["content"][0]["text"]
+    got["stayed"] = "ret=0xffffffff" in reply and "call_completed" not in (s.tool("poll_events", timeout_ms=500) or "")
+    return all(got.values()), f"{got}"
+
+
+def undefined_instruction(s):
+    """Dynarmic would abort the process on leaving such a stop."""
+    at = s.sym("getpid")
+    s.tool("patch", address=hex(at), assembly="udf #0" if s.sym("atol") % 2 else "hlt #0")
+    r = s.tool("call_function", address=hex(at)) or ""
+    event = s.tool("poll_events", timeout_ms=1000) or ""
+    if not s.dynarmic and s.sym("atol") % 2:  # Unicorn reports this one as an error
+        return "Call FAILED" in r and "0x2a" in s.atol(), f"{r[:40]!r}"
+    seen = ["PAUSED" in r]
+    if s.dynarmic:
+        seen += ["restart the server" in x for x in (r, event)]
+        seen += ["restart the server" in (s.tool(t, 15) or "") for t in ("continue_execution", "step_out", "stop_execution")]
+        seen.append("PC = " in (s.tool("get_register", name="PC") or "") and s.p.poll() is None)
+    else:
+        seen.append("restart" not in r + event and "Stopped" in (s.tool("stop_execution", 15) or "") and "0x2a" in s.atol())
+    return all(seen), f"{seen}"
+
+
+def trace_resume(s):
+    """Changes while paused make unidbg visit an instruction twice. trace_code must record it once and break_on stop there once."""
+    if s.dynarmic:
+        return True, "not applicable on Dynarmic"
+    f, arm = s.sym("getpid"), s.sym("atol") % 2
+    start = f & ~1
+    width = 2 if arm else 4
+    loop = hex(start + width)
+    code = ("movs r0, #3", "subs r0, #1", f"bne #{loop}", "bx lr") if arm else ("mov x0, #3", "subs x0, x0, #1", f"b.ne #{loop}", "ret")
+    for i, x in enumerate(code):
+        s.tool("patch", address=hex(f + i * width), assembly=x)
+    whole = dict(begin=hex(start), end=hex(start + 4 * width - 1))
+    change = lambda: s.tool("add_breakpoint", address=hex(s.sym("atol")))
+
+    def run(changes, *before_resume):
+        """Resume until the call ends. Returns the number of stops and the traced offsets."""
+        text = s.tool("call_function", address=hex(f)) or ""
+        for step in before_resume:
+            step()
+        events = ""
+        for _ in range(12):
+            while "No events" not in (r := s.tool("poll_events", timeout_ms=400) or "No events"):
+                events += r
+            if "PAUSED" not in text or "call_completed" in events:
+                break
+            if changes:
+                change()
+            s.tool("continue_execution")
+        return events.count('"breakpoint_hit"'), [(int(x, 16) - start) // width for x in re.findall(r'"trace_code","address":"(\w+)"', events)]
+
+    want = [0, 1, 2, 1, 2, 1, 2, 3]
+    got = {}
+    for changes in (False, True):
+        s.tool("trace_code", break_on=loop, **whole)
+        got["break_on", changes] = run(changes) == (3, want)
+        s.tool("trace_code", begin=loop, end=loop, break_on=loop)
+        got["one instruction", changes] = run(changes) == (3, [1] * 3)
+        s.tool("trace_code", **whole)
+        s.tool("add_breakpoint", address=hex(f + width))
+        got["breakpoint", changes] = run(changes) == (3, want)
+        s.tool("trace_code", begin=loop, end=loop)  # now the breakpoint is the older one
+        got["older breakpoint", changes] = run(changes) == (3, [1] * 3)
+        s.tool("remove_breakpoint", address=loop)
+        s.tool("add_breakpoint", address=hex(f + width), temporary=True)
+        got["started there", changes] = run(changes, lambda: s.tool("trace_code", begin=loop, end=loop, break_on=loop)) == (3, [1] * 3)
+    return all(got.values()), f"wrong: {[k for k, v in got.items() if not v]}"
+
+
+def value_types(s):
+    """Integers and booleans that do not fit must be refused, not changed."""
+    c = dict(module_name="libc.so")
+    at = hex(s.sym("atol"))
+    bad = [("read_memory", dict(address=at, size=v)) for v in (4294967300, 1.9, "abc", "0x10", True, [1], "", 1e300)]
+    bad += [("add_breakpoint", dict(address=at, temporary=v)) for v in ("yes", 1, [], "")]
+    bad += [("search_memory", dict(pattern="00", max_results=0)), ("poll_events", dict(timeout_ms="abc")), ("read_memory", dict(address="xyz"))]
+    bad += [] if s.dynarmic else [("step_into", dict(count=0))]
+    wrong = [f"{t}{a}" for t, a in bad if not re.search("must be|not a hex number", s.tool(t, **a) or "no reply")]
+    good = [s.tool("read_memory", address=at, size=v) for v in (4, "4", 4.0, " 4 ")]
+    ok = len(set(good)) == 1 and "must" not in good[0] and s.tool("read_memory", address=at, size=None) == s.tool("read_memory", address=at)
+    s.tool("add_breakpoint", address=at, temporary="True")
+    ok = ok and "[temporary]" in s.tool("list_breakpoints") and "0x2a" in (s.tool("call_symbol", symbol_name="atoi", args=["s:42"], return_type=None, **c) or "")
+    return ok and not wrong, f"accepted: {wrong}, valid forms work: {ok}"
+
+
+def odd_addresses(s):
+    """Addresses that were cut to 32 bits, or where no instruction can start."""
+    at, arm = s.sym("atol"), s.sym("atol") % 2
+    seen = ["must be a multiple of 4" in (s.tool("call_function", address=hex((at & ~3) + 2)) or "")]
+    if arm:
+        high = hex(at + (1 << 32))
+        r = [s.tool("add_breakpoint", address=high), s.tool("add_breakpoint_by_offset", module_name="libc.so", offset="ffffffffffff"),
+             s.tool("disassemble", address=high), s.tool("patch", address=high, assembly="nop"), s.tool("call_function", address=high)]
+        seen += [bool(re.search("[Uu]nmapped|not a 32-bit", x or "")) and "added" not in x and "Patched" not in x for x in r]
+        seen.append("No breakpoints" in s.tool("list_breakpoints"))
+    return all(seen) and "0x2a" in s.atol(), f"refused: {seen}"
+
+
+def trace_shutdown(s, kind="text"):
+    """A server that is stopped during a traced call must leave everything recorded so far, in a complete file."""
+    if s.dynarmic:
+        return True, "not applicable on Dynarmic"
+    start = lambda: re.search(r" to ([^ ]+\.(txt|ktr))", s.tool("trace_to_file", module_name="libc.so", format=kind))[1]
+    lines = lambda path: re.findall(rb"\] (0x\w+): \"", open(path, "rb").read())
+    whole = start()
+    s.atol()
+    if kind == "text":
+        whole = lines(whole)
+    path = start()
+    strtol = s.sym("strtol")
+    s.tool("add_breakpoint", address=hex(strtol), temporary=True)
+    paused = "PAUSED" in s.atol()
+    s.p.terminate()
+    s.p.wait(10)
+    if kind == "ktr":  # the version number is raised once the trailer is written
+        ok = open(path, "rb").read(8) == b"KTRF\2\0\0\0"
+    else:
+        got = lines(path)
+        ok = len(got) > 5 and got == whole[:len(got)] and whole.index(hex(strtol & ~1).encode()) in (len(got), len(got) - 1)
+    return paused and ok, f"{kind}: {os.path.getsize(path)} bytes, complete={ok}"
+
+
+def trace_shutdown_ktr(s):
+    return trace_shutdown(s, "ktr")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("jar"); ap.add_argument("lib")
@@ -1034,7 +1209,8 @@ def main():
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
              wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
-             protocol, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll]
+             protocol, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
+             lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 
@@ -1042,7 +1218,8 @@ def main():
     jobs = [(c.__name__, c, a.lib) for c in cases]
     jobs += [("bad_config", bad_config, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
-    jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth)]
+    jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth,
+                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown)]
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]
 
     if a.only:

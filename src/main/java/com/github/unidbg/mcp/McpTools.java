@@ -28,6 +28,8 @@ import com.github.zhkl0228.demumble.DemanglerFactory;
 import com.github.unidbg.arm.AbstractARMDebugger;
 import com.github.unidbg.signal.SignalTask;
 import com.github.unidbg.thread.Task;
+import com.github.unidbg.thread.ThreadDispatcher;
+import com.github.unidbg.thread.UniThreadDispatcher;
 import com.github.unidbg.thread.Waiter;
 import com.github.zhkl0228.demumble.GccDemangler;
 import com.sun.jna.Pointer;
@@ -50,16 +52,19 @@ import java.io.OutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.Callable;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -76,7 +81,7 @@ public class McpTools {
     private TraceHook activeTraceCode;
     private TraceHook activeTraceRead;
     private TraceHook activeTraceWrite;
-    private TraceFile activeTraceFile;
+    private volatile TraceFile activeTraceFile;
     private String traceFileSummary;
 
     private static class Allocation {
@@ -93,6 +98,7 @@ public class McpTools {
     public McpTools(Emulator<?> emulator, McpServer server) {
         this.emulator = emulator;
         this.server = server;
+        watchForDeadlocks();
     }
 
     public void addCustomTool(String name, String description, String... paramNames) {
@@ -299,6 +305,7 @@ public class McpTools {
 
     /** LOCAL UB-18: upstream checks only assemble and patch, where a missing text aborted the JVM. */
     private JSONObject checkArguments(String name, JSONObject args) {
+        args.values().removeIf(Objects::isNull); // null means "not given"
         for (Object tool : getToolSchemas()) {
             if (!name.equals(((JSONObject) tool).getString("name"))) {
                 continue;
@@ -307,6 +314,8 @@ public class McpTools {
             JSONObject error = checkNames(name, schema.getJSONObject("properties"), args);
             if (error != null) return error;
             error = checkLists(schema.getJSONObject("properties"), args);
+            if (error != null) return error;
+            error = checkIntegersAndBooleans(schema.getJSONObject("properties"), args);
             if (error != null) return error;
             error = checkNumbers(schema.getJSONObject("properties"), args);
             if (error != null) return error;
@@ -369,6 +378,36 @@ public class McpTools {
         return null;
     }
 
+    /**
+     * LOCAL UB-32: fastjson cuts numbers to 32 bits, drops fractions and takes most text for false. Numbers and booleans sent as
+     * text are accepted, as some clients do that.
+     */
+    private static JSONObject checkIntegersAndBooleans(JSONObject properties, JSONObject args) {
+        for (Map.Entry<String, Object> arg : args.entrySet()) {
+            JSONObject property = properties == null ? null : properties.getJSONObject(arg.getKey());
+            String type = property == null ? null : property.getString("type");
+            String text = String.valueOf(arg.getValue()).trim();
+            if ("integer".equals(type)) {
+                try {
+                    if (text.length() > 20) { // BigDecimal would write out 1e999999999
+                        throw new NumberFormatException();
+                    }
+                    arg.setValue(new BigDecimal(text).intValueExact());
+                } catch (ArithmeticException | NumberFormatException e) {
+                    return errorResult("'" + arg.getKey() + "' must be a whole decimal number between " + Integer.MIN_VALUE + " and " + Integer.MAX_VALUE + ".");
+                }
+            } else if ("boolean".equals(type)) {
+                if (!"true".equalsIgnoreCase(text) && !"false".equalsIgnoreCase(text)) {
+                    return errorResult("'" + arg.getKey() + "' must be true or false.");
+                }
+                arg.setValue(Boolean.valueOf(text));
+            }
+        }
+        return null;
+    }
+
+    private static final List<String> CALL_TOOLS = Arrays.asList("call_function", "call_symbol");
+
     public JSONObject callTool(String name, JSONObject args) {
         JSONObject invalid = checkArguments(name, args);
         if (invalid != null) return invalid;
@@ -378,7 +417,8 @@ public class McpTools {
         if (!server.isDebugIdle()) {
             return errorResult("Emulator is not in debug idle state. Tools can only be called when emulator is stopped at a breakpoint.");
         }
-        return server.runOnDebuggerThread(() -> dispatchTool(name, args));
+        Callable<JSONObject> body = () -> dispatchTool(name, args);
+        return CALL_TOOLS.contains(name) ? server.runCall(body) : server.runOnDebuggerThread(body);
     }
 
     /** LOCAL UB-07: resume/step commands sent while nothing is paused would sit in the queue. */
@@ -427,6 +467,52 @@ public class McpTools {
         }
     }
 
+    private static final class Deadlock extends RuntimeException {
+        Deadlock() {
+            super("the call waits for a lock that nothing can release: all threads are waiting. If an earlier call was stopped or crashed " +
+                    "while it held the lock, for example inside malloc, only a restart of the server frees it.");
+        }
+    }
+
+    /**
+     * LOCAL UB-29: unidbg's scheduler waits forever if no thread can go on. That happens easily after stop_execution: the lock that
+     * the stopped code held stays locked. The scheduler goes through its task list again and again, so check there. An extra task
+     * would be simpler, but system calls behave differently if there is more than one.
+     */
+    private void watchForDeadlocks() {
+        ThreadDispatcher dispatcher = emulator.getThreadDispatcher();
+        try {
+            Field field = UniThreadDispatcher.class.getDeclaredField("taskList");
+            field.setAccessible(true);
+            field.set(dispatcher, new ArrayList<Task>(dispatcher.getTaskList()) {
+                @Override
+                public Iterator<Task> iterator() {
+                    if (calling && isDeadlock(this)) {
+                        throw new Deadlock();
+                    }
+                    return super.iterator();
+                }
+            });
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Whether the main thread is among the tasks and all of them wait, without a time limit, for one of the others. */
+    private boolean isDeadlock(List<Task> tasks) {
+        boolean main = false;
+        for (int i = 0; i < tasks.size(); i++) { // not an iterator: that would come back here
+            Task task = tasks.get(i);
+            Waiter waiter = task.getWaiter();
+            if (waiter == null || !"FutexIndefinitelyWaiter".equals(waiter.getClass().getSimpleName()) || // of unidbg-android
+                    task.isFinish() || !task.getSignalTaskList().isEmpty() || waiter.canDispatch()) {
+                return false;
+            }
+            main |= task.isMainThread();
+        }
+        return main && emulator.getThreadDispatcher().getTaskCount() == tasks.size(); // else a new thread is about to start
+    }
+
     /** A call that ended with an exception leaves its task behind, which a later call would then resume. */
     private void dropMainTasks() {
         emulator.getThreadDispatcher().getTaskList().removeIf(task -> {
@@ -439,7 +525,8 @@ public class McpTools {
     }
 
     private JSONObject stoppedResult() {
-        return textResult("STOPPED by stop_execution at 0x" + Long.toHexString(readPc()) + ". There is no return value.");
+        return textResult("STOPPED by stop_execution at 0x" + Long.toHexString(readPc()) + ". There is no return value. " +
+                "A lock that the code held, such as malloc's, stays locked until the server restarts.");
     }
 
     JSONObject describeStop() {
@@ -449,6 +536,29 @@ public class McpTools {
         event.put("pc", "0x" + Long.toHexString(pc));
         putModuleInfo(event, emulator, pc);
         return event;
+    }
+
+    /** LOCAL UB-31: whether Dynarmic's native code will abort once this callback returns, as it does after all but a breakpoint. */
+    boolean isDynarmicAborting() {
+        if (!isDynarmic()) {
+            return false;
+        }
+        boolean interrupt = false;
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) { // the innermost first
+            switch (frame.getMethodName()) {
+                case "notifyCallSVC":
+                    interrupt = true;
+                    break;
+                case "handleInterpreterFallback":
+                    return true;
+                case "handleExceptionRaised":
+                    return !interrupt;
+                case "emu_start":
+                    return false;
+                default:
+            }
+        }
+        return false;
     }
 
     private boolean isDynarmic() {
@@ -576,6 +686,9 @@ public class McpTools {
         if (activeTraceFile != null) {
             activeTraceFile.revisit(pc);
         }
+        if (activeTraceCode != null) {
+            traceCodeVisits.revisit(pc);
+        }
         return true;
     }
 
@@ -583,6 +696,7 @@ public class McpTools {
     private JSONObject resume(String message, Callable<String> prepare) {
         int stop = server.getStopCount();
         if (!isPaused()) return nothingPaused();
+        if (server.isStuck()) return errorResult(McpServer.STUCK);
         return server.runOnDebuggerThread(() -> {
             // The call may have ended meanwhile, or another client resumed it, perhaps up to the next stop.
             if (!isPaused() || server.getStopCount() != stop) return nothingPaused();
@@ -916,6 +1030,9 @@ public class McpTools {
         }
         String permission = args.getString("permission");
         int maxResults = args.containsKey("max_results") ? args.getIntValue("max_results") : 50;
+        if (maxResults < 1) {
+            return errorResult("max_results must be at least 1.");
+        }
 
         byte[] patternBytes;
         byte[] maskBytes;
@@ -1445,7 +1562,8 @@ public class McpTools {
 
     private JSONObject stepInto(JSONObject args) {
         if (isDynarmic()) return noSingleStep();
-        int count = Math.max(1, args.containsKey("count") ? args.getIntValue("count") : 1);
+        int count = args.containsKey("count") ? args.getIntValue("count") : 1;
+        if (count < 1) return errorResult("count must be at least 1.");
         return resume("Stepping " + count + " insn.", () -> stepCommand(count));
     }
 
@@ -1681,6 +1799,7 @@ public class McpTools {
 
     private static final long MAX_TRACE_INSTRUCTIONS = 100_000_000;
 
+    /** LOCAL EXTENSION, see {@link TraceFile}. */
     private JSONObject traceToFile(JSONObject args) {
         if (isDynarmic()) {
             return errorResult("Dynarmic cannot trace. Use the Unicorn2 backend.");
@@ -1740,6 +1859,16 @@ public class McpTools {
         }
     }
 
+    /** The server ends: called on another thread, perhaps during a call. */
+    void closeTraceFile() {
+        TraceFile trace = activeTraceFile;
+        if (trace != null) {
+            trace.close();
+        }
+    }
+
+    private TraceFile.Visits traceCodeVisits;
+
     private JSONObject traceCode(JSONObject args) {
         long begin = parseAddress(args.getString("begin"));
         long end = parseAddress(args.getString("end"));
@@ -1755,7 +1884,12 @@ public class McpTools {
             }
             lastTraceWriteRegs = null;
             lastTraceInsn = null;
+            TraceFile.Visits visits = traceCodeVisits = new TraceFile.Visits(emulator);
             activeTraceCode = emulator.traceCode(begin, end, (emu, address, insn) -> {
+                boolean wasPaused = visits.wasPausedAt(address);
+                if (visits.isRepeat(address)) { // LOCAL UB-02: leaving the block visits the instruction again
+                    return;
+                }
                 JSONObject event = new JSONObject(true);
                 event.put("event", "trace_code");
                 event.put("address", "0x" + Long.toHexString(address));
@@ -1796,7 +1930,7 @@ public class McpTools {
                     }
                 }
                 server.queueEvent(event);
-                if (breakOn != -1 && address == breakOn) {
+                if (breakOn != -1 && address == breakOn && !wasPaused) {
                     emu.attach().debug("trace_code break_on address hit: 0x" + Long.toHexString(address));
                 }
             });
@@ -2121,6 +2255,10 @@ public class McpTools {
     }
 
     private JSONObject runFunction(long address, JSONObject args) {
+        if ((address & (emulator.is64Bit() ? 3 : 2)) != 0 && (emulator.is64Bit() || (address & 1) == 0)) { // LOCAL UB-33
+            return errorResult("No instruction can start at 0x" + Long.toHexString(address) + ": it must be a multiple of 4" +
+                    (emulator.is64Bit() ? "." : ". For Thumb code, add 1."));
+        }
         String returnType = args.getString("return_type");
         if (returnType != null && !"float".equals(returnType) && !"double".equals(returnType)) {
             return errorResult("return_type must be 'float' or 'double'. Leave it out for anything else.");
@@ -2201,6 +2339,9 @@ public class McpTools {
             }
             sb.append('\n');
             return textResult(sb.toString());
+        } catch (Deadlock e) {
+            // stopping a thread that the main thread waits for looks like this too
+            return server.isStopRequested() ? stoppedResult() : errorResult("Call FAILED: " + e.getMessage());
         } catch (Exception e) {
             if (server.isStopRequested()) {
                 return stoppedResult();
@@ -2274,7 +2415,7 @@ public class McpTools {
         }
     }
 
-    /** 32-bit Android returns floating-point values in R0 and R1, 64-bit in D0. */
+    /** LOCAL EXTENSION, as all floating-point support below: 32-bit Android returns floating-point values in R0 and R1, 64-bit in D0. */
     private String floatResult(long general, boolean isDouble) {
         long bits = emulator.is64Bit() ? readVector('D', 0).longValue() : general;
         String register = emulator.is64Bit() ? isDouble ? "d0" : "s0" : isDouble ? "r1:r0" : "r0";
@@ -2613,6 +2754,9 @@ public class McpTools {
                 sb.append(" +data");
             }
             return textResult(sb.toString());
+        } catch (Deadlock e) {
+            return server.isStopRequested() ? stoppedResult() :
+                    errorResult("Failed to allocate memory: " + e.getMessage() + " runtime=true still works.");
         } catch (Exception e) {
             return !runtime && server.isStopRequested() ? stoppedResult() : errorResult("Failed to allocate memory: " + exMsg(e));
         } finally {
@@ -2840,6 +2984,9 @@ public class McpTools {
     }
 
     private long codeAddress(long address) {
+        if (emulator.is32Bit() && address >>> 32 != 0) { // LOCAL UB-33: would be cut to another address
+            throw new IllegalArgumentException("0x" + Long.toHexString(address) + " is not a 32-bit address");
+        }
         return emulator.is32Bit() ? address & 0xfffffffeL : address;
     }
 
@@ -2937,11 +3084,12 @@ public class McpTools {
 
     private static long parseAddress(String address) {
         if (address == null) return 0;
-        address = address.trim();
-        if (address.startsWith("0x") || address.startsWith("0X")) {
-            return Long.parseUnsignedLong(address.substring(2), 16);
+        String hex = address.trim();
+        try {
+            return Long.parseUnsignedLong(hex.startsWith("0x") || hex.startsWith("0X") ? hex.substring(2) : hex, 16);
+        } catch (NumberFormatException e) {
+            throw new NumberFormatException("'" + address + "' is not a hex number of up to 64 bits");
         }
-        return Long.parseUnsignedLong(address, 16);
     }
 
     private static String permString(int prot) {

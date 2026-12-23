@@ -49,24 +49,29 @@ final class TraceFile implements CodeHook {
     private long count;
     private boolean limited;
     private String error;
-    private long lastAddress = -1;
-    private long revisited = -1;
+    private final Visits visits;
 
     /** Records [begin, end]. For ktr, that must be the executable part of the module. */
     TraceFile(Emulator<?> emulator, long begin, long end, Module ktrModule, long limit) throws IOException {
         this.emulator = emulator;
         this.limit = limit;
+        visits = new Visits(emulator);
         file = createFile(ktrModule == null ? ".txt" : ".ktr"); // readable by this user only
-        if (ktrModule == null) {
-            text = new PrintStream(new BufferedOutputStream(Files.newOutputStream(file.toPath()), 1 << 16));
-            recorder = emulator.traceCode(begin, end);
-            recorder.setRedirect(text);
-        } else {
-            text = null;
-            recorder = emulator.traceKtr(ktrModule, file);
+        try {
+            if (ktrModule == null) {
+                text = new PrintStream(new BufferedOutputStream(Files.newOutputStream(file.toPath()), 1 << 16));
+                recorder = emulator.traceCode(begin, end);
+                recorder.setRedirect(text);
+            } else {
+                text = null;
+                recorder = emulator.traceKtr(ktrModule, file);
+            }
+            ((CodeHook) recorder).detach();
+            emulator.getBackend().hook_add_new(this, begin, end, emulator);
+        } catch (IOException | RuntimeException e) {
+            Files.deleteIfExists(file.toPath());
+            throw e;
         }
-        ((CodeHook) recorder).detach();
-        emulator.getBackend().hook_add_new(this, begin, end, emulator);
     }
 
     private static File createFile(String suffix) throws IOException {
@@ -83,12 +88,8 @@ final class TraceFile implements CodeHook {
     }
 
     @Override
-    public void hook(Backend backend, long address, int size, Object user) {
-        boolean again = address == revisited && address == lastAddress;
-        if (again || address != revisited) {
-            revisited = -1;
-        }
-        if (again || error != null) {
+    public synchronized void hook(Backend backend, long address, int size, Object user) {
+        if (visits.isRepeat(address) || error != null) {
             return;
         }
         if (count >= limit) {
@@ -102,16 +103,52 @@ final class TraceFile implements CodeHook {
             return;
         }
         count++;
-        lastAddress = address;
         hits.computeIfAbsent(address, key -> new Hit(size)).count++;
     }
 
-    /**
-     * The instruction we are paused at will be visited again: record it once. Its first visit may still reach this hook,
-     * as the breakpoint's hook can come first.
-     */
     void revisit(long address) {
-        revisited = address;
+        visits.revisit(address);
+    }
+
+    /** Tells the second visit of an instruction from the first, when resuming visits the one we are paused at again. */
+    static final class Visits {
+        private long last = -1;
+        private long revisited = -1;
+        /** A trace that starts during a pause does not see the first visit of the instruction we are paused at. */
+        private boolean startedPaused;
+
+        Visits(Emulator<?> emulator) {
+            startedPaused = emulator.isRunning();
+        }
+
+        /** The instruction we are paused at will be visited again. Its first visit may still follow, as the breakpoint's hook can come first. */
+        void revisit(long address) {
+            revisited = address;
+        }
+
+        /** To be asked at every visit. */
+        boolean isRepeat(long address) {
+            boolean repeat = address == revisited && address == last;
+            if (repeat || address != revisited || startedPaused) {
+                revisited = -1;
+            }
+            startedPaused = false;
+            last = address;
+            return repeat;
+        }
+
+        /** Whether we were paused at this instruction just now. Ask before isRepeat. */
+        boolean wasPausedAt(long address) {
+            return address == revisited;
+        }
+    }
+
+    /** The server ends during the call, on another thread: complete the file as it is. Leaves the emulator alone. */
+    synchronized void close() {
+        if (error == null) {
+            error = "the server was stopped";
+            recorder.stopTrace();
+        }
     }
 
     @Override

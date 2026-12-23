@@ -5,7 +5,7 @@ description: Drive the unidbg MCP server to run Android ARM and ARM64 native cod
 
 # Emulating with the unidbg MCP server
 
-Behaviour below is that of v1.4.1 (2026-12-22). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.4.2 (2026-12-23). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
@@ -40,6 +40,9 @@ Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUS
 | "No call is in progress", yet something is paused | v1.3.2 and older: `allocate_memory` or `free_memory` hit a breakpoint inside `malloc` or `free`. Use `continue_execution`. |
 | A breakpoint stopped only once | v1.4.0 and older: a temporary breakpoint at the same address replaced it. Set it again. |
 | An event or `call_completed` never arrives | v1.4.0 and older: an earlier `poll_events` that the client gave up on took it. Check the state with `check_connection`; the result itself is lost. |
+| "waits for a lock that nothing can release", or (v1.4.1 and older) a call or `allocate_memory` that hangs | An earlier call was stopped or crashed while it held a lock, often inside `malloc`. Restart the slot. Until then, `allocate_memory` with `runtime: true` works. Better: let a call finish with `continue_execution` rather than stop it inside `malloc`. |
+| Dynarmic: "restart the server" at a pause | It cannot run that instruction. Read what you need, then restart the slot. v1.4.1 and older gave no warning, and going on or stopping ended the server. |
+| The result of a call you cancelled | It arrives as `call_completed` in `poll_events`. v1.4.1 and older lost it. |
 | A thread the library started has done nothing yet | Threads run only while a call waits, e.g. in `pthread_join`. `get_threads` lists them. |
 
 ## Arguments
@@ -55,7 +58,7 @@ JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass 
 ## Finding and following code (v1.4.0 and newer)
 
 - A Java native method with no `Java_...` export: `list_jni_natives` gives its address, class and signature.
-- A long run: `trace_to_file` before the call, instead of `trace_code`, whose events are dropped after 10,000. The call's result names the file and the hottest code. Search the file with `grep` rather than reading it whole: a line is about 100 bytes. Unicorn2 only. Delete the file afterwards.
+- A long run: `trace_to_file` before the call, instead of `trace_code`, whose events are dropped after 10,000. The call's result names the file and the hottest code. Search the file with `grep` rather than reading it whole: a line is 100 to 150 bytes. Unicorn2 only. Delete the file afterwards; unless the slot sets `UNIDBG_TRACE_DIR`, it is in the temporary directory, which may be in memory.
 
 ## Reporting
 
