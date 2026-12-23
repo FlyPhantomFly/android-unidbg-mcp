@@ -50,7 +50,7 @@ public class McpServer {
     }
 
     private final int port;
-    private final McpTools mcpTools;
+    private volatile McpTools mcpTools; // another one after reset_emulator or load_library
     private final Map<String, McpSession> sessions = new ConcurrentHashMap<>();
     private HttpServer httpServer;
     private ExecutorService executor;
@@ -62,6 +62,7 @@ public class McpServer {
     public McpServer(Emulator<?> emulator, int port) {
         this.port = port;
         this.mcpTools = new McpTools(emulator, this);
+        mcpTools.loadEnded();
     }
 
     public int getPort() {
@@ -284,6 +285,11 @@ public class McpServer {
     /** Runs every queued operation. Re-entered from the debugger loop while an operation is paused. */
     public void executePendingOperation() {
         reportSilentStop();
+        if (afterSwitch != null) {
+            Runnable finish = afterSwitch;
+            afterSwitch = null;
+            finish.run();
+        }
         Operation operation;
         while ((operation = operations.poll()) != null) {
             Operation outer = activeOperation;
@@ -302,25 +308,118 @@ public class McpServer {
             } finally {
                 activeOperation = outer;
             }
-            boolean detached;
-            synchronized (operation) {
-                detached = operation.detached;
-                operation.finished = true;
-                if (outer == null || detached) { // detaching refused other tools, also while a call is paused
-                    debugIdle = true;
-                }
-                operation.reply.complete(result);
+            if (switched) { // answer from the loop of the new debugger, which is the first to be ready for the next request
+                switched = false;
+                Operation reset = operation;
+                JSONObject reply = result;
+                afterSwitch = () -> finish(reset, outer, reply);
+                wakeDebugger();
+                throw new TargetSwitched();
             }
-            if (detached) {
-                queueCompleted(result);
+            finish(operation, outer, result);
+        }
+    }
+
+    private void finish(Operation operation, Operation outer, JSONObject result) {
+        boolean detached;
+        synchronized (operation) {
+            detached = operation.detached;
+            operation.finished = true;
+            if (outer == null || detached) { // detaching refused other tools, also while a call is paused
+                debugIdle = true;
             }
+            operation.reply.complete(result);
+        }
+        if (detached) {
+            queueCompleted(result);
+        }
+    }
+
+    /** LOCAL EXTENSION: a new emulator with its library, ready to take over. */
+    public static final class Target {
+        final String description;
+        final Runnable activate;
+
+        /** @param activate runs just before the old emulator is closed; it must detach that one's debugger from this server */
+        public Target(String description, Runnable activate) {
+            this.description = description;
+            this.activate = activate;
+        }
+    }
+
+    /** LOCAL EXTENSION: how the host starts another emulator, for reset_emulator and load_library. */
+    public interface TargetLoader {
+        /**
+         * Runs on the debugger thread. Must not change anything about the current target.
+         * @param library null for the current one
+         * @param created to be told about the new emulator before any of its code runs, so that stop_execution can reach it
+         */
+        Target load(String library, Consumer<Emulator<?>> created) throws Exception;
+    }
+
+    /** LOCAL EXTENSION: leaves the loop of the old emulator's debugger. The host then runs the new one's. An Error, as that loop catches exceptions. */
+    public static final class TargetSwitched extends Error {
+        TargetSwitched() {
+            super("another emulator took over", null, false, false);
+        }
+    }
+
+    private TargetLoader targetLoader;
+    private volatile McpTools loading;
+    private boolean switched; // debugger thread only
+    private Runnable afterSwitch; // debugger thread only
+
+    public void setTargetLoader(TargetLoader loader) {
+        targetLoader = loader;
+    }
+
+    boolean canSwitchTarget() {
+        return targetLoader != null;
+    }
+
+    McpTools getTools() {
+        return mcpTools;
+    }
+
+    /** The old emulator goes only once the new one works. */
+    JSONObject switchTarget(String library) {
+        McpTools old = mcpTools;
+        if (old.isRunning()) {
+            return McpTools.errorResult(stuck ? STUCK : "A call is paused. End it with continue_execution or stop_execution first.");
+        }
+        try {
+            Target target = targetLoader.load(library, emulator -> loading = old.forEmulator(emulator));
+            McpTools next = loading;
+            if (isStopRequested()) {
+                next.close();
+                return McpTools.textResult("STOPPED by stop_execution while loading. The emulator from before is still there, unchanged.");
+            }
+            next.loadEnded();
+            target.activate.run();
+            loading = null;
+            mcpTools = next;
+            switched = true;
+            eventQueue.removeIf(event -> !"call_completed".equals(event.getString("event"))); // of the old emulator
+            takeDroppedEvents();
+            old.close();
+            return McpTools.textResult(target.description);
+        } catch (Throwable t) {
+            if (loading != null) {
+                loading.close();
+            }
+            return isStopRequested() ? McpTools.textResult("STOPPED by stop_execution while loading. The emulator from before is still there, unchanged.") :
+                    McpTools.errorResult("Loading failed: " + (t.getMessage() == null ? t : t.getMessage()) + ". The emulator from before is still there, unchanged.");
+        } finally {
+            loading = null;
         }
     }
 
     /** LOCAL UB-13: end the native call in progress, whether it is running, paused or waiting. */
     public JSONObject stopCall() {
         Operation call = outermostOperation;
-        if (call == null || !mcpTools.isCalling()) {
+        McpTools beingLoaded = loading;
+        McpTools tools = beingLoaded == null ? mcpTools : beingLoaded;
+        if (call == null || !tools.isCalling()) {
             return McpTools.errorResult("No call is in progress.");
         }
         if (stuck) {
@@ -333,13 +432,13 @@ public class McpServer {
                 if (call.finished) {
                     return McpTools.textResult("Stopped. The call ends with a STOPPED result.");
                 }
-                if (mcpTools.isRunning()) {
+                if (tools.isRunning()) {
                     lastRunning = System.nanoTime();
-                    mcpTools.stopEmulation();
+                    tools.stopEmulation();
                 }
             }
             if (!stopIfPaused(call) && System.nanoTime() - lastRunning > TimeUnit.MILLISECONDS.toNanos(300)) {
-                mcpTools.abortWait();
+                tools.abortWait();
             }
         }
         return McpTools.errorResult("The call did not stop. The Dynarmic backend cannot interrupt looping native code; restart the server.");
@@ -833,6 +932,7 @@ public class McpServer {
                 "- Use read_string/read_std_string/read_typed/read_pointer for structured data.\n" +
                 "- find_symbol only has .dynsym/exports. For stripped symbols: address = module_base + IDA_offset.\n" +
                 "- allocate_memory: malloc when stopped (efficient), mmap when running (page-aligned). free_memory to release.\n" +
+                (canSwitchTarget() ? "- reset_emulator starts afresh with the same library, load_library with another one. Both discard breakpoints, patches and memory.\n" : "") +
                 "- iOS: dump_objc_class/dump_gpb_protobuf call ObjC runtime internally, WILL modify registers/stack.";
     }
 

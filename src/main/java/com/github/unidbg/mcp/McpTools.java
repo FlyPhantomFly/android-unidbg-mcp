@@ -43,11 +43,14 @@ import keystone.exceptions.OpenFailedKeystoneException;
 import keystone.natives.DirectMappingKeystoneNative;
 import org.apache.commons.codec.DecoderException;
 import org.apache.commons.codec.binary.Hex;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import unicorn.Arm64Const;
 import unicorn.ArmConst;
 import unicorn.UnicornConst;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
@@ -73,6 +76,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class McpTools {
+
+    private static final Logger log = LoggerFactory.getLogger(McpTools.class);
 
     private final Emulator<?> emulator;
     private final McpServer server;
@@ -134,6 +139,32 @@ public class McpTools {
     }
 
     private final Map<String, HostTool> hostTools = new LinkedHashMap<>();
+
+    /** LOCAL EXTENSION: the same tools for another emulator. */
+    McpTools forEmulator(Emulator<?> other) {
+        McpTools tools = new McpTools(other, server);
+        tools.customTools.addAll(customTools);
+        tools.hostTools.putAll(hostTools);
+        tools.setCallExtension(extraArgHelp, beforeCall, extraArgs, describeResult);
+        tools.calling = true; // until loadEnded: initialisers and JNI_OnLoad can hang like any call
+        return tools;
+    }
+
+    void loadEnded() {
+        calling = false;
+        dropMainTasks(); // of a JNI_OnLoad that failed
+    }
+
+    void close() {
+        try {
+            if (activeTraceFile != null) {
+                activeTraceFile.discard();
+            }
+            emulator.close();
+        } catch (IOException | RuntimeException e) {
+            log.warn("closing the emulator failed", e);
+        }
+    }
 
     /**
      * LOCAL EXTENSION: a tool that needs more than the emulator. It runs on the debugger thread and returns its text.
@@ -278,6 +309,14 @@ public class McpTools {
                 param("address", "string", "Hex address to free")));
         tools.add(toolSchema("list_allocations", "List active allocations from allocate_memory."));
 
+        if (server.canSwitchTarget()) {
+            tools.add(toolSchema("reset_emulator", "Start afresh: load the current library again, from disk, into a new emulator. Discards breakpoints, patches, memory and Java objects. " +
+                    "Frees locks that a stopped call left behind. Not while a call is paused."));
+            tools.add(toolSchema("load_library", "Load another library into a new emulator and discard the current one, as reset_emulator does. If loading fails, nothing changes. " +
+                            "32 or 64-bit is detected. Runs the library's initialisers and JNI_OnLoad: on Dynarmic, a crash there ends the server.",
+                    param("path", "string", "Absolute path of the .so file on the server's machine")));
+        }
+
         if (emulator.getFamily() == Family.iOS) {
             tools.add(toolSchema("inspect_objc_msg", "Show current objc_msgSend: receiver class + selector from X0/X1. Pure memory parsing, no state change."));
             tools.add(toolSchema("get_objc_class_name", "Get ObjC class name of object. Pure memory parsing, no state change.",
@@ -417,7 +456,7 @@ public class McpTools {
         if (!server.isDebugIdle()) {
             return errorResult("Emulator is not in debug idle state. Tools can only be called when emulator is stopped at a breakpoint.");
         }
-        Callable<JSONObject> body = () -> dispatchTool(name, args);
+        Callable<JSONObject> body = () -> server.getTools().dispatchTool(name, args); // another emulator may have taken over by then
         return CALL_TOOLS.contains(name) ? server.runCall(body) : server.runOnDebuggerThread(body);
     }
 
@@ -808,6 +847,8 @@ public class McpTools {
             case "allocate_memory": return allocateMemory(args);
             case "free_memory": return freeMemory(args);
             case "list_allocations": return listAllocations();
+            case "reset_emulator": return server.switchTarget(null);
+            case "load_library": return server.switchTarget(args.getString("path"));
             case "inspect_objc_msg": return inspectObjcMsg();
             case "get_objc_class_name": return getObjcClassName(args);
             case "dump_objc_class": return dumpObjcClass(args);

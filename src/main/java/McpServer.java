@@ -1,10 +1,10 @@
 import com.github.unidbg.Module;
 import com.github.unidbg.AndroidEmulator;
+import com.github.unidbg.Emulator;
 import com.github.unidbg.arm.AbstractARMDebugger;
 import com.github.unidbg.arm.backend.BackendFactory;
 import com.github.unidbg.arm.backend.DynarmicFactory;
 import com.github.unidbg.arm.backend.Unicorn2Factory;
-import com.github.unidbg.debugger.Debugger;
 import com.github.unidbg.linux.android.AndroidEmulatorBuilder;
 import com.github.unidbg.linux.android.AndroidResolver;
 import com.github.unidbg.linux.android.dvm.BaseVM;
@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 import com.github.unidbg.linux.android.dvm.AbstractJni;
 import com.github.unidbg.linux.android.dvm.DvmClass;
 import com.github.unidbg.linux.android.dvm.DvmObject;
@@ -28,19 +29,49 @@ import com.github.unidbg.linux.android.dvm.array.ByteArray;
 import com.github.unidbg.pointer.UnidbgPointer;
 import org.apache.commons.codec.DecoderException;
 import org.apache.commons.codec.binary.Hex;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 public class McpServer {
 
+    /** Checks the file, because unidbg loads one that is cut off or made for another processor without an error. */
     private static boolean is64Bit(File library) throws IOException {
-        try (InputStream in = new FileInputStream(library)) {
-            byte[] ident = new byte[5];
-            if (in.read(ident) != ident.length || ident[0] != 0x7f || ident[1] != 'E' || ident[2] != 'L' || ident[3] != 'F') {
+        try (RandomAccessFile file = new RandomAccessFile(library, "r")) {
+            byte[] bytes = new byte[64];
+            int length = file.read(bytes);
+            if (length < 5 || bytes[0] != 0x7f || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F') {
                 throw new IOException("not an ELF file: " + library);
             }
-            return ident[4] == 2; // EI_CLASS: 1 = 32-bit, 2 = 64-bit
+            boolean is64Bit = bytes[4] == 2; // EI_CLASS: 1 = 32-bit, 2 = 64-bit
+            if (length < bytes.length) {
+                throw new IOException("the file is cut off: " + library);
+            }
+            ByteBuffer header = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+            int machine = header.getShort(18);
+            if (machine != (is64Bit ? 183 : 40)) { // EM_AARCH64, EM_ARM
+                throw new IOException("not an ARM library: " + library);
+            }
+            long table = is64Bit ? header.getLong(32) : header.getInt(28) & 0xffffffffL;
+            int entrySize = header.getShort(is64Bit ? 54 : 42) & 0xffff, entries = header.getShort(is64Bit ? 56 : 44) & 0xffff;
+            byte[] entry = new byte[is64Bit ? 56 : 32];
+            for (int k = 0; k < entries; k++) {
+                long at = table + (long) k * entrySize;
+                if (at < 0 || at + entry.length > file.length()) {
+                    throw new IOException("the file is cut off: " + library);
+                }
+                file.seek(at);
+                file.readFully(entry);
+                ByteBuffer segment = ByteBuffer.wrap(entry).order(ByteOrder.LITTLE_ENDIAN);
+                long offset = is64Bit ? segment.getLong(8) : segment.getInt(4) & 0xffffffffL;
+                long size = is64Bit ? segment.getLong(32) : segment.getInt(16) & 0xffffffffL;
+                if (segment.getInt(0) == 1 && (offset < 0 || size < 0 || offset + size > file.length())) { // PT_LOAD
+                    throw new IOException("the file is cut off: " + library);
+                }
+            }
+            return is64Bit;
         }
     }
 
@@ -157,6 +188,124 @@ public class McpServer {
         return sb.toString();
     }
 
+    /**
+     * At an undefined instruction or a brk, unidbg waits for debugger commands. While a library is loading, it would get the server's,
+     * or without any, run into the same instruction forever. Stop the function that got there instead.
+     */
+    private static final class NoCommands extends InputStream {
+        final Emulator<?> emulator;
+        boolean asked;
+
+        NoCommands(Emulator<?> emulator) {
+            this.emulator = emulator;
+        }
+
+        @Override
+        public int read() {
+            asked = true;
+            emulator.getBackend().emu_stop();
+            return -1;
+        }
+    }
+
+    /** An emulator with the library in it. */
+    private static final class Target {
+        final File library;
+        final AndroidEmulator emulator;
+        final VM vm;
+        final String description;
+        /** Empty, or a line about what went wrong. */
+        final String warning;
+
+        /** @param created is told about the emulator before any code of the library runs */
+        Target(File library, Consumer<Emulator<?>> created) throws IOException {
+            this.library = library;
+            boolean is64Bit = library == null || is64Bit(library);
+            emulator = boot(is64Bit);
+            created.accept(emulator);
+            vm = emulator.createDalvikVM();
+            vm.setJni(new AbstractJni() {});
+            if (library == null) {
+                description = "empty emulator, no library";
+                warning = "";
+                return;
+            }
+            InputStream commands = System.in;
+            NoCommands noCommands = new NoCommands(emulator);
+            System.setIn(noCommands);
+            DalvikModule dm;
+            String problem = "";
+            try {
+                dm = vm.loadLibrary(library, false);
+                try {
+                    dm.callJNI_OnLoad(emulator);
+                } catch (RuntimeException e) { // usually a Java method that AbstractJni does not implement
+                    problem = "WARNING: JNI_OnLoad failed (" + e.getMessage() + "), so functions it registers or prepares may not work.\n";
+                }
+            } finally {
+                System.setIn(commands);
+            }
+            if (noCommands.asked) {
+                problem = "WARNING: loading was cut short, because the library ran an undefined instruction or a breakpoint of its own. The server log shows where. " +
+                        "Functions it registers or prepares may not work.\n";
+            }
+            warning = problem;
+            description = "loaded " + library + " at 0x" + Long.toHexString(dm.getModule().base)
+                    + " (size 0x" + Long.toHexString(dm.getModule().size) + ")";
+        }
+
+        void log() {
+            if (!warning.isEmpty()) {
+                System.err.println("[McpServer] " + warning.trim());
+            }
+            (library == null ? System.err : System.out).println("[McpServer] " + description);
+        }
+
+        /**
+         * unidbg's debugger only reports breakpoints to its own mcpServer field, which is normally set by the console "mcp"
+         * command. That command silently moves to another port when the requested one is busy, so set the field directly instead.
+         */
+        void reportTo(com.github.unidbg.mcp.McpServer server) {
+            try {
+                Field field = AbstractARMDebugger.class.getDeclaredField("mcpServer");
+                field.setAccessible(true);
+                field.set(emulator.attach(), server);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+
+    /** Replaced by reset_emulator and load_library, on the main thread. */
+    private static Target current;
+
+    private static void describeArguments(com.github.unidbg.mcp.McpServer server) {
+        server.setCallExtension(
+                "- JNIEnv*: \"env\". For Java_* and RegisterNatives functions: [\"env\", \"jclass:com/example/Foo\", ...]\n" +
+                "- jclass: \"jclass:com/example/Foo\", jstring: \"js:text\", jbyteArray: \"jb:48656c6c6f\"\n" + current.warning,
+                numbers -> releaseLocalRefs(current.vm, numbers), arg -> jniArgument(current.vm, arg), value -> describeJniObject(current.vm, value));
+    }
+
+    private static com.github.unidbg.mcp.McpServer.Target replace(com.github.unidbg.mcp.McpServer server, String path, Consumer<Emulator<?>> created) throws IOException {
+        File library = path == null ? current.library : new File(path);
+        if (path != null && !library.isAbsolute()) {
+            throw new IOException("path must be absolute, not " + path);
+        }
+        if (library != null && !library.isFile()) {
+            throw new IOException("no such file: " + library);
+        }
+        Target next = new Target(library, created);
+        String text = next.description + '\n' + next.warning +
+                "This is a new emulator: breakpoints, patches, allocations and Java objects are gone, and addresses may differ.\n" +
+                (path == null ? "" : "A restart of the server loads the library it was started with again.\n");
+        return new com.github.unidbg.mcp.McpServer.Target(text, () -> {
+            next.reportTo(server);
+            current.reportTo(null); // closing its emulator would stop the server
+            current = next;
+            next.log();
+        });
+    }
+
     public static void main(String[] args) throws Exception {
         // --- Resolve configuration ---
         // Priority: CLI arg[0] > UNIDBG_LIB env var
@@ -164,33 +313,14 @@ public class McpServer {
         // on every restart. Exit code 2 tells systemd not to retry.
         String libPath = args.length > 0 ? args[0] : System.getenv("UNIDBG_LIB");
         int port = 0;
-        AndroidEmulator emulator = null;
-        VM vm = null;
-        String warning = "";
         try {
             // Priority: CLI arg[1] > UNIDBG_PORT env var > default 9239
             port = Integer.parseInt(args.length > 1 ? args[1] : System.getenv().getOrDefault("UNIDBG_PORT", "9239"));
             if (port < 1 || port > 65535) {
                 throw new IllegalArgumentException("port must be between 1 and 65535, not " + port);
             }
-            File library = libPath == null || libPath.isEmpty() ? null : new File(libPath);
-            emulator = boot(library == null || is64Bit(library));
-            vm = emulator.createDalvikVM();
-            vm.setJni(new AbstractJni() {});
-            if (library != null) {
-                DalvikModule dm = vm.loadLibrary(library, false);
-                try {
-                    dm.callJNI_OnLoad(emulator);
-                } catch (RuntimeException e) { // usually a Java method that AbstractJni does not implement
-                    warning = "WARNING: JNI_OnLoad failed (" + e.getMessage() + "), so functions it registers or prepares may not work.\n";
-                    System.err.println("[McpServer] " + warning.trim());
-                }
-                System.out.println("[McpServer] loaded " + libPath
-                        + " at 0x" + Long.toHexString(dm.getModule().base)
-                        + " (size 0x" + Long.toHexString(dm.getModule().size) + ")");
-            } else {
-                System.err.println("[McpServer] no library path provided — starting with empty emulator");
-            }
+            current = new Target(libPath == null || libPath.isEmpty() ? null : new File(libPath), emulator -> {});
+            current.log();
         } catch (Throwable t) {
             System.err.println("[McpServer] cannot start with this configuration: " + t);
             t.printStackTrace();
@@ -199,28 +329,14 @@ public class McpServer {
 
         // --- Start MCP server ---
         com.github.unidbg.mcp.McpServer server =
-                new com.github.unidbg.mcp.McpServer(emulator, port);
-
-        VM jvm = vm;
-        String jniWarning = warning;
-        server.setCallExtension(
-                "- JNIEnv*: \"env\". For Java_* and RegisterNatives functions: [\"env\", \"jclass:com/example/Foo\", ...]\n" +
-                "- jclass: \"jclass:com/example/Foo\", jstring: \"js:text\", jbyteArray: \"jb:48656c6c6f\"\n" + jniWarning,
-                numbers -> releaseLocalRefs(jvm, numbers), arg -> jniArgument(jvm, arg), value -> describeJniObject(jvm, value));
-
-        AndroidEmulator target = emulator;
+                new com.github.unidbg.mcp.McpServer(current.emulator, port);
+        describeArguments(server);
         server.addHostTool("list_jni_natives", "List the native methods the library bound with RegisterNatives: address, offset, Java class, method and signature. " +
                         "Call one with call_function: [\"env\", \"jclass:the/Class\", ...].",
                 Map.of("filter", "Optional. Part of the class, method or signature, ignoring case"),
-                toolArgs -> listJniNatives(target, jvm, toolArgs.getString("filter")));
-
-        // unidbg's debugger only reports breakpoints to its own mcpServer field, which is normally
-        // set by the console "mcp" command. That command silently moves to another port when the
-        // requested one is busy, so set the field directly instead.
-        Debugger debugger = emulator.attach();
-        Field field = AbstractARMDebugger.class.getDeclaredField("mcpServer");
-        field.setAccessible(true);
-        field.set(debugger, server);
+                toolArgs -> listJniNatives(current.emulator, current.vm, toolArgs.getString("filter")));
+        server.setTargetLoader((path, created) -> replace(server, path, created));
+        current.reportTo(server);
 
         server.start();
 
@@ -235,7 +351,9 @@ public class McpServer {
         // --- Service tool calls forever from the debugger's command loop ---
         while (true) {
             try {
-                debugger.run(ignored -> null);
+                current.emulator.attach().run(ignored -> null);
+            } catch (com.github.unidbg.mcp.McpServer.TargetSwitched e) {
+                describeArguments(server); // for clients that connect from now on
             } catch (Throwable t) {
                 System.err.println("[McpServer] debugger loop error: " + t);
                 Thread.sleep(50);

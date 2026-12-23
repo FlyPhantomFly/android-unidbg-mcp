@@ -16,6 +16,7 @@ class Server:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
+        self.lib, self.jna = os.path.abspath(a.lib), os.path.abspath(os.path.expanduser(a.jna))
         self.dynarmic = a.backend == "dynarmic"
         self.jstack = os.path.join(os.path.dirname(a.java), "jstack")
         self.cwd = tempfile.TemporaryDirectory()  # JVM crash logs land here
@@ -79,7 +80,7 @@ class Server:
 
 def catalog(s):
     n = len(s.rpc("tools/list")["result"]["tools"])
-    return n == 44, f"{n} tools (README says 44)"
+    return n == 46, f"{n} tools (README says 46)"
 
 
 def call(s):
@@ -1081,7 +1082,7 @@ def undefined_instruction(s):
     seen = ["PAUSED" in r]
     if s.dynarmic:
         seen += ["restart the server" in x for x in (r, event)]
-        seen += ["restart the server" in (s.tool(t, 15) or "") for t in ("continue_execution", "step_out", "stop_execution")]
+        seen += ["restart the server" in (s.tool(t, 15) or "") for t in ("continue_execution", "step_out", "stop_execution", "reset_emulator")]
         seen.append("PC = " in (s.tool("get_register", name="PC") or "") and s.p.poll() is None)
     else:
         seen.append("restart" not in r + event and "Stopped" in (s.tool("stop_execution", 15) or "") and "0x2a" in s.atol())
@@ -1193,6 +1194,121 @@ def trace_shutdown_ktr(s):
     return trace_shutdown(s, "ktr")
 
 
+def reset(s):
+    """reset_emulator gives a clean emulator, also after a lock was left behind, any number of times. Not while a call is paused."""
+    c = dict(module_name="libc.so")
+    dup = lambda: s.tool("call_symbol", 6, symbol_name="strdup", args=["s:" + "x" * 3000], **c) or "hangs"
+    arm = s.sym("atol") % 2
+    new = lambda: "new emulator" in (s.tool("reset_emulator", 30) or "")
+    seen = {}
+    s.tool("allocate_memory", size=16)
+    s.tool("patch", address=hex(s.sym("atoi")), assembly="movs r0, #7" if arm else "mov x0, #7")
+    if not s.dynarmic:
+        s.tool("trace_to_file", **c)
+    unlock = s.sym("pthread_mutex_unlock")
+    s.tool("add_breakpoint", address=hex(unlock))
+    dup()
+    seen["refused while paused"] = "paused" in (s.tool("reset_emulator", 30) or "") and "PC = " in s.tool("get_register", name="PC")
+    s.tool("stop_execution")
+    s.drain()
+    s.tool("remove_breakpoint", address=hex(unlock & ~1))
+    seen["lock"] = "nothing can release" in dup() and new() and "ret=0x" in dup()
+    seen["clean"] = ("No breakpoints" in s.tool("list_breakpoints") and "No active" in s.tool("list_allocations") and
+                     "0x2a" in s.tool("call_symbol", symbol_name="atoi", args=["s:42"], **c) and "Trace:" not in s.atol())
+    cycle = []
+    for _ in range(8):
+        s.tool("add_breakpoint_by_symbol", symbol_name="atol", temporary=True, **c)
+        cycle.append(new() and "PAUSED" not in s.atol())
+        s.tool("add_breakpoint_by_symbol", symbol_name="atol", temporary=True, **c)
+        cycle.append("PAUSED" in s.atol())
+        s.tool("continue_execution")
+        cycle.append("0x2a" in s.drain())
+    seen["8 times"] = all(cycle)
+    s.atol()
+    new()
+    seen["old events gone"] = "No events" in s.tool("poll_events", timeout_ms=0)
+    return all(seen.values()), f"{seen}"
+
+
+def load_other(s):
+    """load_library switches between 64 and 32-bit. A library that cannot be loaded changes nothing."""
+    c = dict(module_name="libc.so")
+    libs = [os.path.join(s.jna, abi, "libjnidispatch.so") for abi in ("armeabi-v7a", "arm64-v8a")]
+    if not all(map(os.path.exists, libs)):
+        return True, "test libraries missing"
+    load = lambda path: s.tool("load_library", 30, path=path) or "no reply"
+    at = s.sym("atoi")
+    for i, x in enumerate(("mov x0, #7", "ret")):
+        s.tool("patch", address=hex(at + 4 * i), assembly=x)
+    same = lambda: "ret=0x7 " in s.tool("call_symbol", symbol_name="atoi", args=["s:42"], **c)
+    broken = os.path.join(s.cwd.name, "broken.so")
+    with open(libs[1], "rb") as f, open(broken, "wb") as out:
+        out.write(f.read()[:3000])
+    x86 = os.path.join(s.cwd.name, "x86.so")
+    with open(libs[1], "rb") as f, open(x86, "wb") as out:
+        data = f.read()
+        out.write(data[:18] + b"\x3e\0" + data[20:])
+    bad = [load(x) for x in ("/nonexistent.so", "relative.so", "/", s.log.name, broken, x86)]
+    seen = {"refused": all("still there" in x for x in bad) and same()}
+    for _ in range(2):
+        for path, arch in zip(libs, ("ARM32", "ARM64")):
+            ok = f"loaded {path}" in load(path) and arch in s.tool("check_connection") and "0x2a" in s.atol()
+            ok = ok and "4.0.1" in s.tool("call_symbol", module_name="libjnidispatch.so", symbol_name="Java_com_sun_jna_Native_getNativeVersion", args=["env", "jclass:com/sun/jna/Native"])
+            s.tool("add_breakpoint_by_symbol", symbol_name="atol", temporary=True, **c)
+            ok = ok and "PAUSED" in s.atol()
+            s.tool("continue_execution")
+            seen[arch] = seen.get(arch, True) and ok and "0x2a" in s.drain()
+    seen["reset keeps it"] = f"loaded {libs[1]}" in s.tool("reset_emulator", 30)
+    return all(seen.values()), f"{seen}"
+
+
+def load_hangs(s):
+    """A library whose JNI_OnLoad never returns can be stopped, and the emulator from before is still there."""
+    if s.dynarmic:
+        return True, "not applicable: Dynarmic cannot interrupt a loop"
+    at, base = (int(x, 16) for x in (re.search(r"@ 0x(\w+)", s.tool("find_symbol", module_name="libjnidispatch.so", symbol_name="JNI_OnLoad"))[1],
+                                    re.search(r"libjnidispatch\.so 0x(\w+)", s.tool("list_modules"))[1]))
+    seen = []
+    for code, name in ((b"\0\0\0\x14", "loops"), (b"\0\0\x40\xd4", "traps")):  # b . and hlt #0
+        with open(s.lib, "rb") as f:
+            data = bytearray(f.read())
+        data[at - base:at - base + 4] = code
+        path = os.path.join(s.cwd.name, name + ".so")
+        with open(path, "wb") as f:
+            f.write(data)
+        s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="getpid")
+        with ThreadPoolExecutor(1) as pool:
+            f = pool.submit(s.tool, "load_library", 40, path=path)
+            time.sleep(4)
+            if name == "loops":
+                seen.append(not f.done() and "Stopped" in (s.tool("stop_execution", 15) or "") and "STOPPED" in f.result() and
+                            "Total: 1" in s.tool("list_breakpoints") and "0x2a" in s.atol())
+            else:
+                seen.append(f.done() and "WARNING: loading was cut short" in f.result() and "0x2a" in s.atol())
+    seen.append("loaded" in s.tool("load_library", 30, path=s.lib) and "0x2a" in s.atol())
+    return all(seen), f"loop stopped/trap does not block/loads afterwards: {seen}"
+
+
+def reset_busy(s):
+    """Requests of other clients that arrive during a reset must be answered."""
+    calls, wrong = [], []
+
+    def client(_):
+        while not done:
+            r = s.tool("call_symbol", 20, module_name="libc.so", symbol_name="atol", args=["s:42"])
+            calls.append(r)
+            if r is None or "0x2a" not in r and "not in debug idle" not in r:
+                wrong.append(r)
+    done = []
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(client, i) for i in range(4)]
+        ok = ["new emulator" in (s.tool("reset_emulator", 30) or "") for _ in range(10)]
+        done.append(1)
+        [j.result() for j in jobs]
+    refused = sum("not in debug idle" in (r or "") for r in calls)
+    return all(ok) and not wrong and "0x2a" in s.atol(), f"{sum(ok)} resets, {len(calls)} calls meanwhile, {refused} refused as busy, wrong: {wrong[:2]}"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("jar"); ap.add_argument("lib")
@@ -1210,7 +1326,8 @@ def main():
              wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
              protocol, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
-             lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr]
+             lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr,
+             reset, load_other, reset_busy]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 
@@ -1219,7 +1336,8 @@ def main():
     jobs += [("bad_config", bad_config, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
     jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth,
-                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown)]
+                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset)]
+    jobs.append(("load_hangs", load_hangs, jna("arm64-v8a")))
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]
 
     if a.only:

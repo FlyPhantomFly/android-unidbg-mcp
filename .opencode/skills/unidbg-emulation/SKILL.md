@@ -5,7 +5,7 @@ description: Drive the unidbg MCP server to run Android ARM and ARM64 native cod
 
 # Emulating with the unidbg MCP server
 
-Behaviour below is that of v1.4.2 (2026-12-23). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.5.0 (2026-12-23). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
@@ -40,7 +40,7 @@ Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUS
 | "No call is in progress", yet something is paused | v1.3.2 and older: `allocate_memory` or `free_memory` hit a breakpoint inside `malloc` or `free`. Use `continue_execution`. |
 | A breakpoint stopped only once | v1.4.0 and older: a temporary breakpoint at the same address replaced it. Set it again. |
 | An event or `call_completed` never arrives | v1.4.0 and older: an earlier `poll_events` that the client gave up on took it. Check the state with `check_connection`; the result itself is lost. |
-| "waits for a lock that nothing can release", or (v1.4.1 and older) a call or `allocate_memory` that hangs | An earlier call was stopped or crashed while it held a lock, often inside `malloc`. Restart the slot. Until then, `allocate_memory` with `runtime: true` works. Better: let a call finish with `continue_execution` rather than stop it inside `malloc`. |
+| "waits for a lock that nothing can release", or (v1.4.1 and older) a call or `allocate_memory` that hangs | An earlier call was stopped or crashed while it held a lock, often inside `malloc`. `reset_emulator` (before v1.5.0: restart the slot). Until then, `allocate_memory` with `runtime: true` works. Better: let a call finish with `continue_execution` rather than stop it inside `malloc`. |
 | Dynarmic: "restart the server" at a pause | It cannot run that instruction. Read what you need, then restart the slot. v1.4.1 and older gave no warning, and going on or stopping ended the server. |
 | The result of a call you cancelled | It arrives as `call_completed` in `poll_events`. v1.4.1 and older lost it. |
 | A thread the library started has done nothing yet | Threads run only while a call waits, e.g. in `pthread_join`. `get_threads` lists them. |
@@ -54,6 +54,13 @@ Every element of `args` is a string, and bare numbers are **hex**: `"10"` is 16.
 For an output buffer: `allocate_memory` → pass its address → `read_memory` → `free_memory`.
 JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass `JNIEnv*`, a class, a string and a byte array. Returned objects are described after the handle. A handle is valid only in the next call: pass it there again or it is freed.
 32-bit targets: an odd code address means Thumb, and a `jlong` / `long long` argument is `"l:0x..."`.
+
+## Starting afresh or switching library (v1.5.0 and newer)
+
+- `reset_emulator` loads the same library again from disk, in well under a second. It discards breakpoints, patches, allocations and Java objects, for every client. Not while a call is paused.
+- `load_library` with an absolute path on the server's machine switches to another library, 32 or 64-bit. If it fails, nothing changes. A restart of the slot goes back to its configured library.
+- Afterwards take addresses from `list_modules` again. A `WARNING` in the reply means that part of the library's setup did not run.
+- Neither helps if a loop on Dynarmic is running or Dynarmic says "restart the server": restart the slot. On Dynarmic, a library that crashes while loading ends the server; try it on Unicorn2 first.
 
 ## Finding and following code (v1.4.0 and newer)
 
