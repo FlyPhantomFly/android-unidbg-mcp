@@ -529,6 +529,19 @@ def arm32(s):
     return all(seen), f"arch/args/disassemble/listed as Thumb/wide value refused/break/step/resume/patch/step_over blo: {seen}"
 
 
+def assemble_thumb(s):
+    """Keystone gives no bytes and no error for Thumb code at a sign-extended address and for a branch out of range."""
+    sp = int(re.search(r"0x(\w+)", s.tool("get_register", name="SP"))[1], 16) - 0x100 & ~3
+    seen = [sp >= 0x80000000]
+    seen.append("02e0 (2 bytes)" in s.tool("assemble", assembly=f"b #{hex(sp + 8)}", address=hex(sp + 1)))
+    seen.append("Patched 2 bytes" in s.tool("patch", assembly=f"b #{hex(sp + 8)}", address=hex(sp + 1)))
+    seen.append(": 02 E0" in s.tool("read_memory", address=hex(sp), size=4))
+    seen += ["no bytes" in s.tool(t, assembly="b #0x121e5200", address=hex(sp + 1)) for t in ("assemble", "patch")]
+    seen.append(": 02 E0" in s.tool("read_memory", address=hex(sp), size=4))
+    seen += ["failed" in s.tool("assemble", assembly=x) for x in ("", "bogus r0")]
+    return all(seen), f"high address: assembled/patched/written; out of range refused/unchanged; bad text refused: {seen}"
+
+
 def jni(s):
     r = s.tool("call_symbol", module_name="libjnidispatch.so", symbol_name="Java_com_sun_jna_Native_getNativeVersion",
                args=["env", "jclass:com/sun/jna/Native"]) or ""
@@ -810,7 +823,8 @@ def main():
 
     jna = lambda abi: os.path.join(os.path.expanduser(a.jna), abi, "libjnidispatch.so")
     jobs = [(c.__name__, c, a.lib) for c in cases]
-    jobs += [("bad_config", bad_config, None), ("arm32", arm32, jna("armeabi-v7a"))]
+    jobs += [("bad_config", bad_config, None), ("arm32", arm32, jna("armeabi-v7a")),
+             ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]
 
     if a.only:

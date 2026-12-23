@@ -6,7 +6,7 @@
 
     <groupId>com.github.dragon</groupId>
     <artifactId>unidbg-mcp</artifactId>
-    <version>1.3.3</version>
+    <version>1.3.4</version>
     <packaging>jar</packaging>
 
     <name>unidbg-mcp</name>
@@ -15,7 +15,7 @@
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.release>11</maven.compiler.release>
-        <unidbg.version>ed0aab74ab</unidbg.version>
+        <unidbg.version>8e30928395</unidbg.version>
     </properties>
 
     <!-- unidbg is distributed via JitPack builds of github.com/zhkl0228/unidbg -->
@@ -27,7 +27,7 @@
     </repositories>
 
     <dependencies>
-        <!-- unidbg Android emulator: pinned to upstream master commit ed0aab74ab
+        <!-- unidbg Android emulator: pinned to upstream master commit 8e30928395
              (JitPack publishes commit builds under com.github.USER.REPO) -->
         <dependency>
             <groupId>com.github.zhkl0228.unidbg</groupId>
