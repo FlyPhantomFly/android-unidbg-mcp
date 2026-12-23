@@ -29,9 +29,9 @@ Work top to bottom; skip a section only by recording why. Each check names the f
 
 - [ ] Argument parsing matches docs: bare numbers and `0x`-prefixed are **both hex**; `s:` C string, `b:` hex byte array, `null`. A decimal reinterpretation is a High finding.
 - [ ] Allocation bookkeeping (`allocate_memory`/`free_memory`/`list_allocations`): malloc-vs-mmap selection rules hold, no double-free, no unbounded growth.
-- [ ] Event queue: `breakpoint_hit`, `execution_completed`, and trace events are delivered through `poll_events`; trace auto-removal on breakpoint/step/finish matches the README. Prove delivery with a real breakpoint through the runner; reading `McpTools` alone does not show that nothing calls it.
+- [ ] Event queue: `breakpoint_hit`, `execution_completed`, and trace events are delivered through `poll_events`; trace auto-removal on breakpoint/step/finish matches the docs. Prove delivery with a real breakpoint through the runner; reading `McpTools` alone does not show that nothing calls it.
 - [ ] Breakpoint variants (`address`, `module+offset`, `module+symbol`) normalize consistently; symbol lookups only see exports.
-- [ ] Backend capability gating matches the README matrix (Unicorn2 full; Dynarmic calls, memory, patching, breakpoints and `step_out`; the runner offers no other backend). Unsupported operations should fail clearly, not silently no-op.
+- [ ] Backend capability gating matches the docs (Unicorn2 full; Dynarmic calls, memory, patching, breakpoints and `step_out`; the runner offers no other backend). Unsupported operations should fail clearly, not silently no-op.
 - [ ] iOS-only tools (`dump_objc_class`, `dump_gpb_protobuf`, ObjC helpers) do not break Android builds and are documented as unavailable without `unidbg-ios`.
 
 ## Docs
@@ -52,8 +52,8 @@ Work top to bottom; skip a section only by recording why. Each check names the f
 ## Behaviour and exposure
 
 - [ ] `scripts/mcp_probe.py` run on a clean-built jar; with both backends; every case is `OK`.
-- [ ] Listening address, authentication and CORS match what the README says.
-- [ ] Skills agree with the README, and each `.opencode/skills/*` has a working `.claude/skills/*` symlink.
+- [ ] Listening address, authentication and CORS match what the docs say.
+- [ ] Skills agree with the docs, and each `.opencode/skills/*` has a working `.claude/skills/*` symlink.
 
 ## Report hygiene
 

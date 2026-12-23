@@ -59,7 +59,7 @@ One block per finding, ordered by severity:
 
 ## Docs and deployment drift
 
-- Tool count vs README, parameter tables
+- Tool count and parameters vs `docs/tools.md`
 - Falsifiable claims checked (pin, base address, backend matrix, Java version)
 - Unit/slot drift between repo copies and deployed config
 - Staleness: `~/.m2` snapshot jars vs checkout; runner class present

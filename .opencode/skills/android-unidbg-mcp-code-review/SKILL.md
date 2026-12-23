@@ -11,7 +11,7 @@ A review judges whether a change is correct, safe, tested, and consistent with t
 
 - **Two layers, two owners.** The MCP protocol layer `com.github.unidbg.mcp` (`McpServer`, `McpTools`, `McpSession`, `MergedInputStream`) is vendored from upstream unidbg, where it is upstream-owned code. Since 2026-12-21 it **deliberately differs** from upstream: every local change is a bug fix marked `LOCAL UB-nn` and recorded for upstream PRs in `docs/UPSTREAM-BUGS.md`, which is local-only and gitignored. `TraceFile` is this repo's own addition. The shade filter in `pom.xml` strips the artifact's copies. This repo's own code is the runner `src/main/java/McpServer.java` (CLI/env config, emulator boot, target load, queued tool-call poll loop) plus the build, systemd deployment and docs.
 - **Pin.** unidbg arrives from JitPack at commit `${unidbg.version}` (groupId `com.github.zhkl0228.unidbg`). JitPack's generated POMs are invalid, so every transitive dependency is pinned explicitly in `pom.xml`; those versions must match what unidbg declares at the pinned commit, not at some older tag.
-- **48 tools**, implemented in `src/main/java/com/github/unidbg/mcp/McpTools.java` (`list_jni_natives` in the runner), documented in the README tool catalog.
+- **51 tools**, implemented in `src/main/java/com/github/unidbg/mcp/McpTools.java` (`list_jni_natives` in the runner), documented in `docs/tools.md`.
 - **Deployment.** systemd user template `unidbg-mcp@N.service`, slot configs under `~/.config/unidbg/slot-N.conf`. Slot 1 (port 9239) runs the standalone fat jar (`target/unidbg-mcp.jar`, Main-Class `McpServer`) since 2026-12-21; rebuilding replaces the jar under it, so review builds belong in a separate copy of the tree. Overlay mode from the `~/github/unidbg` checkout (local `deployment` branch) is the alternative. `master` in that checkout must stay a pristine upstream mirror so pulls fast-forward.
 - Java 11+ required; the deployed service pins Java 21 (`/usr/lib/jvm/java-21-openjdk-amd64`). Maven wrapper 3.9.9 — no system Maven needed.
 - **Skills.** Real files live in `.opencode/skills/`; `.claude/skills/` holds relative symlinks to them. Edit only the former, and add a symlink for each new skill.
@@ -80,10 +80,10 @@ Run it for both `--backend unicorn2` and `--backend dynarmic`. Every case must p
 
 ### 5. Catalog, docs, and deployment drift
 
-- Count tool registrations in `McpTools.java` and compare with the README's "48 tools" and its parameter tables. When a slot is connected, `check_connection` + the tool list is the live cross-check.
-- README claims are falsifiable; check the load-bearing ones: pin sha, base address/size example, backend capability matrix, Java version, setup commands, `~/.m2`/JitPack behavior.
+- Count tool registrations in `McpTools.java` and compare with the "51 tools" and the parameters in `docs/tools.md`, and with the count in `README.md` and `docs/getting-started.md`. When a slot is connected, `check_connection` + the tool list is the live cross-check.
+- Claims in `README.md` and `docs/` are falsifiable; check the load-bearing ones: pin sha, base address/size example, backend capability matrix, Java version, setup commands, `~/.m2`/JitPack behavior.
 - Repo copies (`systemd/`, `slots/`, and the `mcp/` copies in `~/github/unidbg`) versus deployed `~/.config/systemd/user/` and `~/.config/unidbg/`. Unit `WorkingDirectory`, override Java pin, unique ports, existing library paths.
-- Deployment evidence is `systemctl --user status` plus journal lines (`loaded ...`, `listening ...`), not the README's description.
+- Deployment evidence is `systemctl --user status` plus journal lines (`loaded ...`, `listening ...`), not the description in the docs.
 
 ### 6. Review the change itself
 

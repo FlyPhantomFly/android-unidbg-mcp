@@ -21,7 +21,7 @@ class Server:
         self.jstack = os.path.join(os.path.dirname(a.java), "jstack")
         self.cwd = tempfile.TemporaryDirectory()  # JVM crash logs land here
         self.log = open(os.path.join(self.cwd.name, "log"), "wb")
-        self.p = subprocess.Popen([a.java, "-Djava.io.tmpdir=" + self.cwd.name, "-jar", a.jar, a.lib, str(self.port)], cwd=self.cwd.name,
+        self.p = subprocess.Popen([a.java, *getattr(a, "opts", []), "-Djava.io.tmpdir=" + self.cwd.name, "-jar", a.jar, a.lib, str(self.port)], cwd=self.cwd.name,
                                   stdin=subprocess.DEVNULL, env={**os.environ, "UNIDBG_BACKEND": a.backend}, stdout=self.log, stderr=subprocess.STDOUT)
         for _ in range(300):
             if self.p.poll() is not None:
@@ -80,7 +80,7 @@ class Server:
 
 def catalog(s):
     n = len(s.rpc("tools/list")["result"]["tools"])
-    return n == 48, f"{n} tools (README says 48)"
+    return n == 51, f"{n} tools (README says 51)"
 
 
 def call(s):
@@ -1391,6 +1391,181 @@ def snapshot_speed(s):
     return good == 100 and took < 150, f"{good} of 100 rounds, {took:.0f} ms each"
 
 
+def snapshot_memory(a):
+    """A snapshot that does not fit in Java's memory must be refused. On Dynarmic it ended the server."""
+    with Server(argparse.Namespace(**{**vars(a), "opts": ["-Xmx160m"]})) as s:
+        big = lambda: s.tool("call_symbol", 20, module_name="libc.so", symbol_name="malloc", args=["0x6000000"]) or ""
+        got = ["ret=0x" in big(), "Saved" in (s.tool("save_snapshot", 30) or ""), "ret=0x" in big()]
+        got.append("not enough Java memory" in (s.tool("save_snapshot", 30) or ""))
+        got.append("Restored" in (s.tool("restore_snapshot", 30) or "") and "0x2a" in (s.atol() or ""))
+        return all(got), f"96 MiB/saved/96 more/refused/older one restored: {got}"
+
+
+def hook_calls(s, after=0):
+    """{number: rest of the line} of the logged calls."""
+    return {int(n): t for n, t in re.findall(r"^#(\d+) (.*)$", s.tool("read_hook_log", after=after, limit=10000) or "", re.M)}
+
+
+def hooks(s):
+    """Arguments, callers and return values of all types, without a pause, next to breakpoints and steps."""
+    c = dict(module_name="libc.so")
+    call = lambda f, *a, **k: s.tool("call_symbol", symbol_name=f, args=list(a), **{**c, **k}) or "no reply"
+    hook = lambda f, types, ret="ptr", m="libc.so": s.tool("add_hook", module_name=m, symbol_name=f, arg_types=types, return_type=ret)
+    arm = s.sym("atol") % 2
+    last = lambda: (list(hook_calls(s).values()) or [""])[-1]
+    seen = {}
+    plain = s.tool("read_memory", address=hex(s.sym("atoi") & ~1), size=32)
+    # nested: atoi calls strtol
+    hook("atoi", ["str"], "int")
+    hook("strtol", ["str", "ptr", "int"], "int")
+    r = call("atoi", "s:42")
+    log = hook_calls(s)
+    seen["nested"] = "ret=0x2a" in r and "2 hooked call(s) logged: read_hook_log after=0" in r and list(log) == [1, 2] and \
+        re.fullmatch(r'atoi\(0x\w+ "42"\) from outside = 42', log[1]) and re.fullmatch(r'strtol\(0x\w+ "42", 0x0, 10\) from ' + ("outside" if arm else r"libc\.so\+0x\w+") + " = 42", log[2])  # 32-bit: a tail call
+    seen["not a breakpoint"] = "No breakpoints" in s.tool("list_breakpoints") and "bp=0" in s.tool("check_connection") and \
+        "only a hook" in s.tool("remove_breakpoint", address=hex(s.sym("atoi")))
+    # breakpoints at the hook: permanent, temporary, removed again
+    before = len(log)
+    s.tool("add_breakpoint_by_symbol", symbol_name="strtol", **c)
+    paused = "PAUSED" in call("atoi", "s:43")
+    running = "(not returned yet)" in last() and "Total: 1 " in s.tool("list_breakpoints")
+    s.tool("continue_execution")
+    s.drain()
+    s.tool("remove_breakpoint", address=hex(s.sym("strtol")))
+    free = "ret=0x2c" in call("atoi", "s:44")
+    s.tool("add_breakpoint_by_symbol", symbol_name="strtol", temporary=True, **c)
+    paused = paused and "PAUSED" in call("atoi", "s:45")
+    s.tool("step_out")  # stops where the hook sees the return
+    stepped = "breakpoint_hit" in s.tool("poll_events", timeout_ms=3000)
+    s.tool("continue_execution")
+    s.drain()
+    call("atoi", "s:46")
+    got = [t.split(" = ")[-1] for t in list(hook_calls(s).values())[before:]]
+    seen["with breakpoints"] = paused and running and free and stepped and got == [x for n in (43, 44, 45, 46) for x in (str(n), str(n))]
+    # a stopped call has no return value
+    s.tool("add_breakpoint_by_symbol", symbol_name="strtol", temporary=True, **c)
+    call("atoi", "s:47")
+    s.tool("stop_execution")
+    s.drain()
+    seen["stopped"] = [t.split(" from ")[1].endswith("(did not return)") for t in list(hook_calls(s).values())[-2:]] == [True, True]
+    if not s.dynarmic:
+        n = len(hook_calls(s))
+        # a step that ends on a hook stops there, and calls are logged once whatever is stepped
+        s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c)
+        call("atoi", "s:48")
+        s.tool("poll_events", timeout_ms=1000)
+        where = []
+        for tool, args in (("step_until_mnemonic", dict(mnemonic="b.w" if arm else "bl")), ("step_into", {}), ("step_into", {}), ("next_block", {})):
+            s.tool(tool, **args)
+            hit = re.search(r'breakpoint_hit","pc":"0x(\w+)', s.tool("poll_events", timeout_ms=3000) or "")
+            where.append(int(hit[1], 16) if hit else None)
+        s.tool("continue_execution")
+        s.drain()
+        s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c)
+        call("atoi", "s:49")
+        s.tool("poll_events", timeout_ms=1000)
+        for _ in range(2):  # one of these blocks begins at the hook
+            s.tool("next_block")
+            s.tool("poll_events", timeout_ms=3000)
+        s.tool("continue_execution")
+        s.drain()
+        names = [t.split("(")[0] + t.split(" = ")[-1] for t in list(hook_calls(s).values())[n:]]
+        seen["steps"] = None not in where and len(set(where)) == 4 and names == ["atoi48", "strtol48", "atoi49", "strtol49"]
+    # types: 64-bit, floating point, on the stack, output buffers
+    hook("strtoll", ["str", "ptr", "int"], "int64")
+    call("strtoll", "s:-5000000000", "null", "a")
+    seen["int64"] = last().endswith("= -5000000000")
+    hook("strtod", ["str", "ptr"], "double")
+    call("strtod", "s:2.5", "null", return_type="double")
+    seen["double"] = last().endswith("= 2.5")
+    hook("ldexp", ["double", "int"], "double", "libm.so" if "@" in (s.tool("find_symbol", module_name="libm.so", symbol_name="ldexp") or "") else "libc.so")
+    for m in ("libm.so", "libc.so"):
+        r = call("ldexp", "d:1.5", "3", module_name=m, return_type="double")
+        if "ret=" in r:
+            break
+    seen["double argument"] = "ldexp(1.5, 3) from outside = 12.0" in last()
+    buf = re.search(r"0x\w+", s.tool("allocate_memory", data="00" * 64, runtime=True))[0]
+    hook("snprintf", ["out:8", "ptr", "str"] + ["int"] * 8 + ["int64", "int"], "int")
+    call("snprintf", buf, "40", "s:%d%d%d%d%d%d%d%d", *"12345678", "l:123456789ab", "9")
+    seen["stack and output"] = re.fullmatch(r'snprintf\(0x\w+, 0x40, 0x\w+ "[%d]+", 1, 2, 3, 4, 5, 6, 7, 8, 1250999896491, 9\) from outside = 8, arg0 -> \[3132333435363738\]', last())
+    hook("strnlen", ["bytes:4", "ptr"], "none")
+    call("strnlen", "b:0102ff0405", "8")
+    seen["bytes, none"] = re.fullmatch(r"strnlen\(0x\w+ \[0102ff04\], 0x8\) from outside ?", last())
+    hook("strnlen", ["str", "ptr"])
+    call("strnlen", "7", "0")
+    seen["bad pointer"] = "strnlen(0x7 (unreadable), 0x0)" in last()
+    # threads
+    hook("labs", ["int"], "int")
+    call("pthread_create", buf, "null", hex(s.sym("labs")), "0x5")
+    h = re.findall(r"0x\w+", s.tool("read_typed", address=buf, type="pointer"))[1]
+    call("pthread_join", h, "null")
+    seen["thread"] = "labs(5)" in last() and "[thread " in last()
+    # survives a snapshot; removed without a trace
+    s.tool("save_snapshot", 20)
+    call("atoi", "s:50")
+    s.tool("restore_snapshot", 20)
+    call("atoi", "s:51")
+    seen["snapshot"] = [t.split(" = ")[-1] for t in list(hook_calls(s).values())[-4:]] == ["50", "50", "51", "51"]
+    n = len(hook_calls(s))
+    s.tool("remove_hook", address=hex(s.sym("strtol")))
+    call("atoi", "s:52")
+    seen["one removed"] = [t.split("(")[0] for t in list(hook_calls(s, n).values())] == ["atoi"]
+    s.tool("remove_hook")
+    call("atoi", "s:53")
+    seen["all removed"] = len(hook_calls(s)) == n + 1 and "No hooks" in s.tool("read_hook_log") and \
+        s.tool("read_memory", address=hex(s.sym("atoi") & ~1), size=32) == plain
+    bad = [s.tool("add_hook", **a) or "" for a in (dict(address=hex(s.sym("atoi")), arg_types=["char"]), dict(address=hex(s.sym("atoi")), return_type="out:4"), {}, dict(module_name="libc.so"),
+           dict(address="0x10"), dict(address=hex(s.sym("atoi")), arg_types=["bytes:999"]), dict(address=hex(s.sym("atoi")), arg_types=["out:4"], return_type="none"))]
+    seen["bad input"] = "No hooks" in s.tool("read_hook_log") and not any("Hook added" in b or "Exception" in b for b in bad)
+    return all(seen.values()), f"wrong: {[k for k, v in seen.items() if not v]}, of {len(seen)}"
+
+
+def qsort(s, n, seed=1):
+    """Arguments for qsort of n strings with strcmp, which wants the string itself: elements of 8 bytes."""
+    import random
+    r = random.Random(seed)
+    data = "".join(("%07d" % r.randrange(10 ** 7)).encode().hex() + "00" for _ in range(n))
+    at = re.search(r"0x\w+", s.tool("allocate_memory", 20, data=data, runtime=True))[0]
+    return at, [at, hex(n), "8", hex(s.sym("strcmp"))]
+
+
+def hooks_busy(s):
+    """Thousands of calls from one place: all logged and returned, result unchanged, readable meanwhile, oldest dropped."""
+    s.tool("add_hook", module_name="libc.so", symbol_name="strcmp", arg_types=["str", "str"], return_type="int")
+    at, args = qsort(s, 1500)
+    seen = []
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(s.tool, "call_symbol", 60, module_name="libc.so", symbol_name="qsort", args=args)
+        while not job.done():
+            seen.append(s.tool("read_hook_log", limit=1) or "HANG")
+            time.sleep(0.05)
+        r = job.result() or "HANG"
+    if "STILL" in r:
+        r = s.drain()
+    data = bytes.fromhex("".join(re.findall(r"[0-9a-f]{2}(?= )", "\n".join(l.split(": ", 1)[1][:49] for l in s.tool("read_memory", address=at, size=12000).splitlines() if ": " in l))))
+    words = [data[i:i + 7] for i in range(0, len(data), 8)]
+    total = int(re.search(r"(\d+) call\(s\) logged", s.tool("read_hook_log", limit=1))[1])
+    log = hook_calls(s)
+    right = 0
+    for t in log.values():
+        m = re.fullmatch(r'strcmp\(0x\w+ "(\d+)", 0x\w+ "(\d+)"\) from libc\.so\+0x\w+ = (-?\d+)', t)
+        right += bool(m) and (int(m[3]) > 0) - (int(m[3]) < 0) == (m[1] > m[2]) - (m[1] < m[2])
+    ok = len(words) == 1500 and words == sorted(words) and total > 10000 and len(log) == right == 10000 and "HANG" not in seen and \
+        "no longer kept" in s.tool("read_hook_log", limit=1)
+    return ok, f"{total} calls, {len(log)} kept, {right} right, {len(words)} sorted={words == sorted(words)}, read {len(seen)} times meanwhile, {r[-90:]!r}"
+
+
+def hook_speed(s):
+    """It is meant for functions that are called often. A breakpoint takes some 10 ms per hit."""
+    _, args = qsort(s, 1000)
+    s.tool("add_hook", module_name="libc.so", symbol_name="strcmp", arg_types=["str", "str"], return_type="int")
+    start = time.time()
+    s.tool("call_symbol", 60, module_name="libc.so", symbol_name="qsort", args=args)
+    took = time.time() - start
+    total = int(re.search(r"(\d+) call\(s\) logged", s.tool("read_hook_log", limit=1))[1])
+    return total > 5000 and took / total < 0.002, f"{total} calls in {took:.2f} s, {took / total * 1e6:.0f} us each"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("jar"); ap.add_argument("lib")
@@ -1409,16 +1584,16 @@ def main():
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
              protocol, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
              lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr,
-             reset, load_other, reset_busy, snapshot, snapshot_speed]
+             reset, load_other, reset_busy, snapshot, snapshot_speed, hooks, hooks_busy, hook_speed]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 
     jna = lambda abi: os.path.join(os.path.abspath(os.path.expanduser(a.jna)), abi, "libjnidispatch.so")
     jobs = [(c.__name__, c, a.lib) for c in cases]
-    jobs += [("bad_config", bad_config, None), ("arm32", arm32, jna("armeabi-v7a")),
+    jobs += [("bad_config", bad_config, None), ("snapshot_memory", snapshot_memory, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
     jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth,
-                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot)]
+                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, hooks, hooks_busy)]
     jobs.append(("load_hangs", load_hangs, jna("arm64-v8a")))
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]
 

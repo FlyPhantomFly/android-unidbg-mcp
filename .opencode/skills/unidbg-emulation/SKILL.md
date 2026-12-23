@@ -5,7 +5,7 @@ description: Drive the unidbg MCP server to run Android ARM and ARM64 native cod
 
 # Emulating with the unidbg MCP server
 
-Behaviour below is that of v1.6.0 (2026-12-23). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.7.0 (2026-12-23). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
@@ -61,6 +61,16 @@ JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass 
 - `load_library` with an absolute path on the server's machine switches to another library, 32 or 64-bit. If it fails, nothing changes. A restart of the slot goes back to its configured library.
 - Afterwards take addresses from `list_modules` again. A `WARNING` in the reply means that part of the library's setup did not run.
 - Neither helps if a loop on Dynarmic is running or Dynarmic says "restart the server": restart the slot. On Dynarmic, a library that crashes while loading ends the server; try it on Unicorn2 first.
+
+## Watching calls without pausing (v1.7.0 and newer)
+
+- `add_hook` on a function, make the call, then `read_hook_log`: one line per call with arguments, caller and return value. Use it instead of a breakpoint for anything called more than a few times.
+- Give `arg_types`, e.g. `["str", "bytes:16", "int"]`. For a buffer the function fills, such as a hash output, use `out:N`: it is read at the return.
+- Hook the first instruction of a function. Elsewhere set `return_type` to `none`, as LR holds no return address there.
+- The log keeps the last 10000 calls, also after `remove_hook` and `restore_snapshot`. `reset_emulator` and `load_library` discard hooks and log.
+- `(did not return)`: the call was stopped, failed, or left by longjmp or an exception. "outside" as caller is your own call.
+- Unicorn2: `step_into`, `next_block` and `step_until_mnemonic` stop at a hook they meet, and where a hooked function returns.
+- Dynarmic: memory at a hook, and where a hooked function returned to, reads as `brk`, as with breakpoints.
 
 ## Many inputs from the same state (v1.6.0 and newer)
 

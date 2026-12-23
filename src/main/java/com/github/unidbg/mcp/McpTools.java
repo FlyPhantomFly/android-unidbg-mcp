@@ -82,6 +82,7 @@ public class McpTools {
 
     private final Emulator<?> emulator;
     private final McpServer server;
+    private final CallHooks hooks;
     private final List<CustomTool> customTools = new ArrayList<>();
     private final Map<Long, Allocation> allocatedBlocks = new LinkedHashMap<>();
     private TraceHook activeTraceCode;
@@ -104,6 +105,7 @@ public class McpTools {
     public McpTools(Emulator<?> emulator, McpServer server) {
         this.emulator = emulator;
         this.server = server;
+        hooks = new CallHooks(emulator, this, this::hookHit);
         watchForDeadlocks();
     }
 
@@ -233,6 +235,20 @@ public class McpTools {
                 param("module_name", "string", "Module name"),
                 param("offset", "string", "Hex offset, e.g. 0x1234"),
                 param("temporary", "boolean", "Auto-remove after first hit. Default false.")));
+        tools.add(toolSchema("add_hook", "Log every call of a function, with arguments, caller and return value, without pausing. Give address, or module_name with symbol_name or offset. " +
+                        "It must be the first instruction of the function. Stays until remove_hook. Read the log with read_hook_log.",
+                param("address", "string", "Optional. Hex address. 32-bit: odd = Thumb"),
+                param("module_name", "string", "Optional. Module name"),
+                param("symbol_name", "string", "Optional. Symbol name"),
+                param("offset", "string", "Optional. Hex offset in the module. 32-bit: odd = Thumb"),
+                listParam("arg_types", "Optional. One type per argument: ptr, int, int64, str (C string), float, double, bytes:N (N bytes at the pointer), " +
+                        "out:N (N bytes at the pointer when the function returns). N is decimal, up to 256. Default: 4 x ptr"),
+                param("return_type", "string", "Optional. As arg_types but not out:N, or 'none' to not wait for the return. Default ptr")));
+        tools.add(toolSchema("remove_hook", "Remove a hook. The log is kept.",
+                param("address", "string", "Optional. Hex address of the function. Without it, all hooks are removed.")));
+        tools.add(toolSchema("read_hook_log", "List the hooks and the calls they logged, in the order they began. Also works while the code runs. The last 10000 calls are kept.",
+                param("after", "integer", "Optional. Only calls after this number, as given in the previous reply. Default 0."),
+                param("limit", "integer", "Optional. Most calls to return. Default 200.")));
         tools.add(toolSchema("continue_execution", "Resume execution from current PC."));
         tools.add(toolSchema("stop_execution", "End the current call_function/call_symbol, whether it is running, paused or waiting. The call then ends with a STOPPED result."));
         tools.add(toolSchema("step_over", "Step over current instruction (skip function calls)."));
@@ -517,7 +533,7 @@ public class McpTools {
     private static final class Deadlock extends RuntimeException {
         Deadlock() {
             super("the call waits for a lock that nothing can release: all threads are waiting. If an earlier call was stopped or crashed " +
-                    "while it held the lock, for example inside malloc, only a restart of the server frees it.");
+                    "while it held the lock, for example inside malloc, reset_emulator frees it, and so does restore_snapshot if the snapshot is from before.");
         }
     }
 
@@ -573,7 +589,7 @@ public class McpTools {
 
     private JSONObject stoppedResult() {
         return textResult("STOPPED by stop_execution at 0x" + Long.toHexString(readPc()) + ". There is no return value. " +
-                "A lock that the code held, such as malloc's, stays locked until the server restarts.");
+                "A lock that the code held, such as malloc's, stays locked until reset_emulator, or restore_snapshot if the snapshot is from before.");
     }
 
     JSONObject describeStop() {
@@ -675,7 +691,7 @@ public class McpTools {
         }
     }
 
-    private void breakPointAdded(long address) {
+    void breakPointAdded(long address) {
         if (!isDynarmic()) {
             leaveBlock();
         } else if (emulator.isRunning() && codeAddress(address) == readPc()) {
@@ -716,6 +732,48 @@ public class McpTools {
         return skip;
     }
 
+    /** The callback of all breakpoints of the user. A hook may be at the same address. */
+    private boolean breakPointHit(Emulator<?> emulator, long address) {
+        if (skipRepeatedHit(emulator, address)) {
+            return true;
+        }
+        hooks.hit(address);
+        restoreHook(address); // a temporary breakpoint is gone by now
+        noteBlockStart(address);
+        return false;
+    }
+
+    /**
+     * The callback of breakpoints that are there only for a hook. A single step or the like that ends here would be
+     * lost, as the backend does not tell it from the breakpoint: so stop while one is under way.
+     */
+    private boolean hookHit(Emulator<?> emulator, long address) {
+        if (skipRepeatedHit(emulator, address)) {
+            return true;
+        }
+        hooks.hit(address);
+        if (stepping) {
+            noteBlockStart(address);
+        }
+        return !stepping;
+    }
+
+    private boolean stepping;
+    private long blockStart = -1;
+
+    /** next_block stops before the breakpoint at the same address is reached: that one must not count again. */
+    private void noteBlockStart(long address) {
+        if (stepping && Arrays.stream(Thread.currentThread().getStackTrace()).anyMatch(frame -> "hookBlock".equals(frame.getMethodName()))) {
+            blockStart = address;
+        }
+    }
+
+    /** Puts back a hook that a removed breakpoint of the user stood in for. */
+    private void restoreHook(long address) {
+        boolean thumb = emulator.is32Bit() && hooks.isThumb(address);
+        hooks.restore(thumb ? address | 1 : address);
+    }
+
     private long readPc() {
         long pc = emulator.getBackend().reg_read(emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_PC : ArmConst.UC_ARM_REG_PC).longValue();
         return emulator.is64Bit() ? pc : pc & 0xffffffffL;
@@ -727,11 +785,16 @@ public class McpTools {
      */
     private boolean prepareResume() {
         skipBreakpointOnce = -1;
+        long pc = readPc();
+        boolean again = blockStart == pc;
+        blockStart = -1;
+        if (again) {
+            skipBreakpointOnce = pc;
+        }
         if (!leaveBlockOnResume) {
-            return false;
+            return again;
         }
         leaveBlockOnResume = false;
-        long pc = readPc();
         boolean thumb = emulator.is32Bit() && ARM.isThumb(emulator.getBackend());
         emulator.getBackend().reg_write(emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_PC : ArmConst.UC_ARM_REG_PC, thumb ? pc | 1 : pc);
         if (emulator.attach().getBreakPoints().containsKey(pc)) {
@@ -755,14 +818,16 @@ public class McpTools {
             // The call may have ended meanwhile, or another client resumed it, perhaps up to the next stop.
             if (!isPaused() || server.getStopCount() != stop) return nothingPaused();
             removeStepBreakPoints(); // of a step that another stop interrupted: the new command replaces it
-            server.resume(prepare.call());
+            String command = prepare.call();
+            stepping = !"c".equals(command);
+            server.resume(command);
             return textResult(message);
         });
     }
 
     private final Map<Long, BreakPoint> stepBreakPoints = new HashMap<>();
 
-    private long readSp() {
+    long readSp() {
         long sp = emulator.getBackend().reg_read(emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_SP : ArmConst.UC_ARM_REG_SP).longValue();
         return emulator.is64Bit() ? sp : sp & 0xffffffffL;
     }
@@ -774,15 +839,22 @@ public class McpTools {
     private void addStepBreakPoint(long address, long minSp) {
         long code = codeAddress(address);
         Debugger debugger = emulator.attach();
-        if (!debugger.getBreakPoints().containsKey(code)) {
+        BreakPoint existing = debugger.getBreakPoints().get(code);
+        if (existing == null || hooks.isOwn(existing)) {
+            replaceBreakPoint(code);
             // Not temporary: that would remove it at the first hit, also when we go on.
             BreakPoint breakPoint = debugger.addBreakPoint(address, (emulator, at) -> {
-                if (skipRepeatedHit(emulator, at) || Long.compareUnsigned(readSp(), minSp) < 0) {
+                if (skipRepeatedHit(emulator, at)) {
+                    return true;
+                }
+                hooks.hit(at);
+                if (Long.compareUnsigned(readSp(), minSp) < 0) {
                     return true;
                 }
                 BreakPoint own = stepBreakPoints.remove(code);
                 if (own != null && debugger.getBreakPoints().get(code) == own) {
                     debugger.removeBreakPoint(code);
+                    restoreHook(code);
                 }
                 return false;
             });
@@ -796,6 +868,7 @@ public class McpTools {
         stepBreakPoints.forEach((address, breakPoint) -> {
             if (debugger.getBreakPoints().get(address) == breakPoint) {
                 debugger.removeBreakPoint(address);
+                restoreHook(address);
             }
         });
         stepBreakPoints.clear();
@@ -810,6 +883,7 @@ public class McpTools {
         if ("next_block".equals(name)) return true;
         if ("step_until_mnemonic".equals(name)) return true;
         if ("poll_events".equals(name)) return true;
+        if ("read_hook_log".equals(name)) return true;
         if ("check_connection".equals(name)) return true;
         for (CustomTool ct : customTools) {
             if (ct.name.equals(name)) return true;
@@ -842,6 +916,9 @@ public class McpTools {
             case "step_out": return stepOut();
             case "next_block": return nextBlock();
             case "step_until_mnemonic": return stepUntilMnemonic(args);
+            case "add_hook": return addHook(args);
+            case "remove_hook": return removeHook(args);
+            case "read_hook_log": return readHookLog(args);
             case "poll_events": return pollEvents(args);
             case "trace_read": return traceRead(args);
             case "trace_write": return traceWrite(args);
@@ -899,7 +976,7 @@ public class McpTools {
         sb.append(" | ").append(hasRunnable ? "custom_tools" : "bp_debug")
                 .append(" idle=").append(server.isDebugIdle())
                 .append(" running=").append(emulator.isRunning())
-                .append(" bp=").append(debugger.getBreakPoints().size())
+                .append(" bp=").append(userBreakPoints().size())
                 .append(" events=").append(server.getPendingEventCount()).append('\n');
         Collection<Module> modules = emulator.getMemory().getLoadedModules();
         sb.append(modules.size()).append(" modules");
@@ -1065,7 +1142,7 @@ public class McpTools {
     }
 
     /** Up to max bytes, fewer if the readable memory ends before that. */
-    private byte[] readUpTo(long address, int max) {
+    byte[] readUpTo(long address, int max) {
         byte[] data = readParts(address, max).get(address);
         return data != null ? data : emulator.getBackend().mem_read(address, 1); // throws the reason
     }
@@ -1439,7 +1516,7 @@ public class McpTools {
     private JSONObject keepPermanent(long address, boolean temporary) {
         long code = codeAddress(address);
         BreakPoint existing = emulator.attach().getBreakPoints().get(code);
-        if (!temporary || existing == null || existing.isTemporary() || stepBreakPoints.get(code) == existing) {
+        if (!temporary || existing == null || existing.isTemporary() || hooks.isOwn(existing) || stepBreakPoints.get(code) == existing) {
             return null;
         }
         return textResult("A permanent breakpoint is already set at 0x" + Long.toHexString(code) + ". It stays, and stops there too.");
@@ -1454,7 +1531,7 @@ public class McpTools {
             JSONObject kept = keepPermanent(address, temporary);
             if (kept != null) return kept;
             replaceBreakPoint(address);
-            BreakPoint bp = emulator.attach().addBreakPoint(address, this::skipRepeatedHit);
+            BreakPoint bp = emulator.attach().addBreakPoint(address, this::breakPointHit);
             breakPointAdded(address);
             if (temporary) {
                 bp.setTemporary(true);
@@ -1482,7 +1559,7 @@ public class McpTools {
                 if (kept != null) return kept;
                 replaceBreakPoint(existing.getAddress());
             }
-            BreakPoint bp = debugger.addBreakPoint(module, symbolName, this::skipRepeatedHit);
+            BreakPoint bp = debugger.addBreakPoint(module, symbolName, this::breakPointHit);
             if (bp == null) {
                 return errorResult("Symbol '" + symbolName + "' not found in " + moduleName);
             }
@@ -1519,7 +1596,7 @@ public class McpTools {
             JSONObject kept = keepPermanent(module.base + offset, temporary);
             if (kept != null) return kept;
             replaceBreakPoint(module.base + offset);
-            BreakPoint bp = emulator.attach().addBreakPoint(module, offset, this::skipRepeatedHit);
+            BreakPoint bp = emulator.attach().addBreakPoint(module, offset, this::breakPointHit);
             breakPointAdded(module.base + offset);
             if (temporary) {
                 bp.setTemporary(true);
@@ -1533,9 +1610,15 @@ public class McpTools {
         }
     }
 
+    private Map<Long, BreakPoint> userBreakPoints() {
+        Map<Long, BreakPoint> own = new LinkedHashMap<>(emulator.attach().getBreakPoints());
+        own.values().removeIf(hooks::isOwn);
+        return own;
+    }
+
     private JSONObject listBreakpoints() {
         try {
-            Map<Long, BreakPoint> breakPoints = emulator.attach().getBreakPoints();
+            Map<Long, BreakPoint> breakPoints = userBreakPoints();
             if (breakPoints.isEmpty()) {
                 return textResult("No breakpoints set.");
             }
@@ -1575,7 +1658,11 @@ public class McpTools {
     private JSONObject removeBreakpoint(JSONObject args) {
         long address = parseAddress(args.getString("address"));
         try {
+            if (!userBreakPoints().containsKey(codeAddress(address))) {
+                return errorResult("No breakpoint found at 0x" + Long.toHexString(address) + (hooks.isHooked(codeAddress(address)) ? ", only a hook: use remove_hook." : ""));
+            }
             boolean removed = emulator.attach().removeBreakPoint(address);
+            restoreHook(codeAddress(address));
             if (removed) {
                 return textResult("Breakpoint removed at 0x" + Long.toHexString(address));
             } else {
@@ -1584,6 +1671,85 @@ public class McpTools {
         } catch (Exception e) {
             return errorResult("Failed to remove breakpoint: " + exMsg(e));
         }
+    }
+
+    private JSONObject addHook(JSONObject args) {
+        String moduleName = args.getString("module_name");
+        String symbolName = args.getString("symbol_name");
+        String offset = args.getString("offset");
+        String at = args.getString("address");
+        if ((at == null ? 0 : 1) + (symbolName == null ? 0 : 1) + (offset == null ? 0 : 1) != 1 || (moduleName == null) != (at != null)) {
+            return errorResult("Give address, or module_name with either symbol_name or offset.");
+        }
+        long address;
+        String name;
+        if (at != null) {
+            address = parseAddress(at);
+            name = null;
+        } else {
+            Module module = emulator.getMemory().findModule(moduleName);
+            if (module == null) {
+                return errorResult("Module not found: " + moduleName);
+            }
+            if (symbolName != null) {
+                Symbol symbol = module.findSymbolByName(symbolName, false);
+                if (symbol == null) {
+                    return errorResult("Symbol '" + symbolName + "' not found in " + moduleName);
+                }
+                address = symbol.getAddress();
+                name = symbolName;
+            } else {
+                address = module.base + parseAddress(offset);
+                name = null;
+            }
+        }
+        JSONObject unmapped = checkMapped(address);
+        if (unmapped != null) return unmapped;
+        if ((address & (emulator.is64Bit() ? 3 : 2)) != 0 && (emulator.is64Bit() || (address & 1) == 0)) { // LOCAL UB-33
+            return errorResult("No instruction can start at 0x" + Long.toHexString(address) + ": it must be a multiple of 4" +
+                    (emulator.is64Bit() ? "." : ". For Thumb code, add 1."));
+        }
+        if (name == null) {
+            Module module = emulator.getMemory().findModuleByAddress(address);
+            name = module == null ? "0x" + Long.toHexString(address) : module.name + "+0x" + Long.toHexString(codeAddress(address) - module.base);
+        }
+        JSONArray types = args.getJSONArray("arg_types");
+        List<String> argTypes = types == null ? Arrays.asList("ptr", "ptr", "ptr", "ptr") : types.toJavaList(String.class);
+        for (String type : argTypes) {
+            String error = CallHooks.checkType(String.valueOf(type), true);
+            if (error != null) return errorResult(error);
+        }
+        String returnType = args.containsKey("return_type") ? args.getString("return_type") : "ptr";
+        String error = "none".equals(returnType) ? null : CallHooks.checkType(String.valueOf(returnType), false);
+        if (error != null) return errorResult(error);
+        if ("none".equals(returnType) && argTypes.stream().anyMatch(type -> type.startsWith("out:"))) {
+            return errorResult("out:N is read when the function returns, which return_type 'none' does not watch.");
+        }
+        try {
+            hooks.add(new CallHooks.Hook(address, name, argTypes, returnType));
+            return textResult("Hook added at 0x" + Long.toHexString(address) + " (" + name + "). Read what it logs with read_hook_log.");
+        } catch (RuntimeException e) {
+            return errorResult("Failed to add a hook: " + exMsg(e));
+        }
+    }
+
+    private JSONObject removeHook(JSONObject args) {
+        String address = args.getString("address");
+        if (address == null) {
+            List<Long> all = hooks.addresses();
+            all.forEach(hooks::remove);
+            return textResult("Removed " + all.size() + " hook(s). The log is kept.");
+        }
+        return hooks.remove(codeAddress(parseAddress(address))) ? textResult("Hook removed at " + address + ". The log is kept.") : errorResult("No hook at " + address);
+    }
+
+    private JSONObject readHookLog(JSONObject args) {
+        long after = args.containsKey("after") ? args.getLongValue("after") : 0;
+        int limit = args.containsKey("limit") ? args.getIntValue("limit") : 200;
+        if (after < 0 || limit < 1) {
+            return errorResult("after must not be negative, and limit must be at least 1.");
+        }
+        return textResult(hooks.describe(after, limit));
     }
 
     private JSONObject continueExecution() {
@@ -2309,6 +2475,11 @@ public class McpTools {
             text.put("text", text.getString("text").trim() + '\n' + traceFileSummary);
             traceFileSummary = null;
         }
+        String logged = hooks.summary();
+        if (logged != null) {
+            JSONObject text = result.getJSONArray("content").getJSONObject(0);
+            text.put("text", text.getString("text").trim() + '\n' + logged);
+        }
         return result;
     }
 
@@ -2358,6 +2529,7 @@ public class McpTools {
                 return errorResult("Call FAILED: the emulated code raised an exception at 0x" + Long.toHexString(readPc()) +
                         ", for example a bad memory access or an unimplemented JNI function. The server log has the details.");
             }
+            hooks.callEnded(true);
             if (returnType != null) {
                 return textResult(floatResult(result.longValue(), "double".equals(returnType)) + '\n');
             }
@@ -2418,6 +2590,9 @@ public class McpTools {
 
     private void callEnded() {
         calling = false;
+        stepping = false;
+        blockStart = -1;
+        hooks.callEnded(false);
         clearPendingStops();
         removeStepBreakPoints();
         dropMainTasks();
@@ -2501,7 +2676,7 @@ public class McpTools {
     /** S, D, Q (and V) registers: S and D are the low part of Q on 64-bit; on 32-bit, Q holds two D and D holds two S. */
     private static final Pattern VECTOR_REGISTER = Pattern.compile("([SDQV])(\\d{1,2})");
 
-    private BigInteger readVector(char type, int number) {
+    BigInteger readVector(char type, int number) {
         int registers = emulator.is64Bit() || type == 'S' || type == 'D' ? 32 : 16;
         if (number >= registers || type == 'V' && emulator.is32Bit()) {
             throw new IllegalArgumentException("no such register");
@@ -3098,7 +3273,7 @@ public class McpTools {
         return emulator.is32Bit() && ((address & 1) != 0 || emulator.isRunning() && ARM.isThumb(emulator.getBackend()));
     }
 
-    private long codeAddress(long address) {
+    long codeAddress(long address) {
         if (emulator.is32Bit() && address >>> 32 != 0) { // LOCAL UB-33: would be cut to another address
             throw new IllegalArgumentException("0x" + Long.toHexString(address) + " is not a 32-bit address");
         }
@@ -3309,13 +3484,17 @@ public class McpTools {
     }
 
     private static JSONObject argsParam() {
+        return listParam("args", "Optional. Args array, format in instructions.");
+    }
+
+    private static JSONObject listParam(String name, String description) {
         JSONObject p = new JSONObject(true);
-        p.put("_name", "args");
+        p.put("_name", name);
         p.put("type", "array");
         JSONObject items = new JSONObject(true);
         items.put("type", "string");
         p.put("items", items);
-        p.put("description", "Optional. Args array, format in instructions.");
+        p.put("description", description);
         return p;
     }
 

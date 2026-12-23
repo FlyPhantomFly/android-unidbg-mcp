@@ -31,7 +31,7 @@ While a call is paused at a breakpoint, queued work runs nested inside that call
 6. Anything set for one call (hooks, step breakpoints, traces) is removed in the `finally` of `doCallFunction`.
 7. Write to code only through `writeCode`; it drops translated code and lifts Dynarmic's breakpoints.
 8. A tool that needs classes from unidbg-android (the VM) belongs in the runner, through `server.addHostTool`: the `mcp` package must also compile inside unidbg-api, for overlay mode.
-9. Update together: the README catalog and tool count, `catalog` in the probe, `buildInstructions` in `McpServer.java`, and the `unidbg-emulation` skill if its use changes.
+9. Update together: `docs/tools.md`, the tool count there, in `README.md` and in `docs/getting-started.md`, `catalog` in the probe, `buildInstructions` in `McpServer.java`, and the `unidbg-emulation` skill if its use changes.
 
 A fix in `com/github/unidbg/mcp` for something upstream also has gets a `LOCAL UB-nn` comment and an entry in `docs/UPSTREAM-BUGS.md` (local-only). An addition gets `LOCAL EXTENSION`.
 
