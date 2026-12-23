@@ -626,6 +626,100 @@ def step_leftover(s):
     return all(seen), f"paused inside, clean list; same with an own breakpoint there: {seen}"
 
 
+def step_interrupted(s):
+    """A step that another breakpoint interrupts is over: after continue, only breakpoints that were set may stop."""
+    c = dict(module_name="libc.so")
+    strtol, atoi = s.sym("strtol"), s.sym("atoi")
+    seen = []
+    for step, first in [("step_out", strtol)] + ([] if s.dynarmic else [("step_over", atoi + 16)]):  # bl strtol
+        s.tool("add_breakpoint", address=hex(first), temporary=True)
+        s.tool("add_breakpoint", address=hex(strtol + 4), temporary=True)
+        s.tool("call_symbol", symbol_name="atoi", args=["s:42"], **c)
+        s.tool("poll_events", timeout_ms=1000)
+        s.tool(step)
+        seen.append(hex(strtol + 4) in (s.tool("poll_events", timeout_ms=2000) or ""))
+        s.tool("continue_execution")
+        end = s.tool("poll_events", timeout_ms=3000) or ""
+        seen.append("0x2a" in end and "breakpoint_hit" not in end)
+        s.tool("stop_execution")
+    return all(seen), f"interrupted/runs to the end, per step tool: {seen}"
+
+
+def version(s):
+    v = s.rpc("initialize")["result"]["serverInfo"]["version"]
+    return bool(re.match(r"\d+\.\d+\.\d+", v)) and v != "1.0.0" and f"unidbg-mcp {v}" in s.tool("check_connection"), f"serverInfo says {v}"
+
+
+def stop_alloc(s):
+    """allocate_memory and free_memory call malloc and free, so they can pause and must be stoppable. Traces survive them."""
+    c = dict(module_name="libc.so")
+    block = re.search(r"0x\w+", s.tool("allocate_memory", size=16))[0]
+    seen = []
+    for tool, symbol, args in (("allocate_memory", "malloc", dict(size=16)), ("free_memory", "free", dict(address=block))):
+        for command in ("stop_execution", "continue_execution"):
+            s.tool("add_breakpoint_by_symbol", symbol_name=symbol, temporary=True, **c)
+            seen.append("PAUSED" in (s.tool(tool, **args) or ""))
+            s.tool("poll_events", timeout_ms=1000)
+            r = s.tool(command, 15) or ""
+            end = s.drain()
+            seen.append("Stopped" in r and "STOPPED" in end if command == "stop_execution" else "0x" in end and "STOPPED" not in end)
+            seen.append("0x2a" in (s.atol() or ""))
+    seen.append("1 active" in (s.tool("list_allocations") or ""))  # the block of the continued malloc
+    if not s.dynarmic:
+        s.tool("trace_code", **s.libc())
+        s.tool("allocate_memory", size=16)
+        s.tool("poll_events", timeout_ms=1000, max_events=10000)
+        s.atol()
+        seen.append("trace_code" in (s.tool("poll_events", timeout_ms=1000) or ""))
+    return all(seen), f"{seen}"
+
+
+def unmapped_breakpoint(s):
+    r = [s.tool("add_breakpoint", address="0xdead0000") or "",
+         s.tool("add_breakpoint_by_offset", module_name="libc.so", offset="0x70000000") or ""]
+    return all("Unmapped" in x for x in r) and "No breakpoints" in s.tool("list_breakpoints"), f"{r}"
+
+
+def protocol(s):
+    def code(method, params):
+        body = json.dumps({"jsonrpc": "2.0", "id": 7, "method": method, "params": params}).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{s.port}/sse", body, {"Content-Type": "application/json"})
+        try:
+            r = json.load(urllib.request.urlopen(req, timeout=5))
+            return r["error"]["code"] if "error" in r else "ok"
+        except OSError as e:
+            return type(e).__name__
+    got = [code("nope", {}), code("tools/call", [1]), code("tools/call", "x"), code("tools/call", {}),
+           code("tools/call", {"name": "list_modules", "arguments": [1]}),
+           code("logging/setLevel", {"level": "loud"}), code("logging/setLevel", {"level": "error"}), code("ping", None)]
+    notified = []
+    for level in ("info", "error"):  # over an SSE session, which is where notifications go
+        with socket.create_connection(("127.0.0.1", s.port), 5) as c:
+            c.sendall(b"GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            c.settimeout(1.5)
+            data = b""
+
+            def read():
+                nonlocal data
+                try:
+                    while chunk := c.recv(65536):
+                        data += chunk
+                except OSError:
+                    pass
+            read()
+            session = re.search(rb"sessionId=([\w-]+)", data)[1].decode()
+            body = json.dumps({"jsonrpc": "2.0", "id": 8, "method": "logging/setLevel", "params": {"level": level}}).encode()
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{s.port}/message?sessionId={session}", body), timeout=5)
+            s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="atol", temporary=True)
+            s.atol()
+            s.tool("continue_execution")
+            s.drain()
+            read()
+            notified.append(b"notifications/message" in data)
+    want = [-32601, -32602, -32602, -32602, -32602, -32602, "ok", "ok"]
+    return got == want and notified == [True, False], f"{got}, notified at info/error: {notified}"
+
+
 def threads(s):
     """Threads created by native code run while a call waits, and can be debugged and stopped."""
     c = dict(module_name="libc.so")
@@ -709,7 +803,8 @@ def main():
     cases = [catalog, call, loopback_only, web_origin, assemble_address, step_out_late, slow_tool, memory_edges, odd_values, unknown_params, call_data, patch_after_run, breakpoint_twice, patch_breakpoint,
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
              wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
-             double_resume, step_leftover, threads, jni_refs, sse_leak]
+             double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
+             protocol, threads, jni_refs, sse_leak]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 

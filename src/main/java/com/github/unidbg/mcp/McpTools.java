@@ -516,6 +516,7 @@ public class McpTools {
         return server.runOnDebuggerThread(() -> {
             // The call may have ended meanwhile, or another client resumed it, perhaps up to the next stop.
             if (!isPaused() || server.getStopCount() != stop) return nothingPaused();
+            removeStepBreakPoints(); // of a step that another stop interrupted: the new command replaces it
             server.resume(prepare.call());
             return textResult(message);
         });
@@ -643,7 +644,8 @@ public class McpTools {
         Debugger debugger = emulator.attach();
         boolean hasRunnable = debugger.hasRunnable();
         sb.append(family.name()).append(' ').append(emulator.is64Bit() ? "ARM64" : "ARM32")
-                .append(" | ").append(backendClass).append(" (").append(getBackendCapabilities(backendClass)).append(")\n");
+                .append(" | ").append(backendClass).append(" (").append(getBackendCapabilities(backendClass))
+                .append(") | unidbg-mcp ").append(McpServer.VERSION).append('\n');
         String processName = emulator.getProcessName();
         int lastSlash = processName.lastIndexOf('/');
         sb.append(lastSlash >= 0 ? processName.substring(lastSlash + 1) : processName);
@@ -1162,8 +1164,20 @@ public class McpTools {
         }
     }
 
+    /** LOCAL UB-23: Unicorn accepts a breakpoint on unmapped memory, where it can never be hit. */
+    private JSONObject checkMapped(long address) {
+        try {
+            emulator.getBackend().mem_read(codeAddress(address), 2);
+            return null;
+        } catch (Exception e) {
+            return errorResult("Unmapped address: 0x" + Long.toHexString(address));
+        }
+    }
+
     private JSONObject addBreakpoint(JSONObject args) {
         long address = parseAddress(args.getString("address"));
+        JSONObject unmapped = checkMapped(address);
+        if (unmapped != null) return unmapped;
         boolean temporary = args.containsKey("temporary") && args.getBooleanValue("temporary");
         try {
             replaceBreakPoint(address);
@@ -1225,6 +1239,8 @@ public class McpTools {
             if (module == null) {
                 return errorResult("Module not found: " + moduleName);
             }
+            JSONObject unmapped = checkMapped(module.base + offset);
+            if (unmapped != null) return unmapped;
             replaceBreakPoint(module.base + offset);
             BreakPoint bp = emulator.attach().addBreakPoint(module, offset, this::skipRepeatedHit);
             breakPointAdded(module.base + offset);
@@ -2008,14 +2024,18 @@ public class McpTools {
             }
             return errorResult(sb.toString());
         } finally {
-            calling = false;
             stopTraces();
-            clearPendingStops();
-            removeStepBreakPoints();
-            dropMainTasks();
-            if (isDynarmic() && server.isStopRequested()) {
-                server.withoutStops(this::dropPendingHalt);
-            }
+            callEnded();
+        }
+    }
+
+    private void callEnded() {
+        calling = false;
+        clearPendingStops();
+        removeStepBreakPoints();
+        dropMainTasks();
+        if (isDynarmic() && server.isStopRequested()) {
+            server.withoutStops(this::dropPendingHalt);
         }
     }
 
@@ -2255,7 +2275,11 @@ public class McpTools {
             runtime = runtimeParam != null ? runtimeParam : false;
         }
         try {
+            calling |= !runtime; // malloc is a call too: it can pause, and stop_execution must be able to end it
             MemoryBlock block = emulator.getMemory().malloc(size, runtime);
+            if (!runtime && server.isStopRequested()) {
+                return stoppedResult();
+            }
             UnidbgPointer pointer = block.getPointer();
             try { // LOCAL UB-08: a failed malloc returns an unusable address instead of an error
                 emulator.getBackend().mem_read(pointer.peer + size - 1, 1);
@@ -2274,7 +2298,9 @@ public class McpTools {
             }
             return textResult(sb.toString());
         } catch (Exception e) {
-            return errorResult("Failed to allocate memory: " + exMsg(e));
+            return !runtime && server.isStopRequested() ? stoppedResult() : errorResult("Failed to allocate memory: " + exMsg(e));
+        } finally {
+            if (!runtime) callEnded();
         }
     }
 
@@ -2291,11 +2317,18 @@ public class McpTools {
                     " Wait until emulator stops first.");
         }
         try {
+            calling |= !alloc.runtime;
             alloc.block.free();
+            if (!alloc.runtime && server.isStopRequested()) {
+                return stoppedResult();
+            }
             allocatedBlocks.remove(address);
             return textResult("Freed 0x" + Long.toHexString(address));
         } catch (Exception e) {
-            return errorResult("Failed to free memory at 0x" + Long.toHexString(address) + ": " + exMsg(e));
+            return !alloc.runtime && server.isStopRequested() ? stoppedResult() :
+                    errorResult("Failed to free memory at 0x" + Long.toHexString(address) + ": " + exMsg(e));
+        } finally {
+            if (!alloc.runtime) callEnded();
         }
     }
 

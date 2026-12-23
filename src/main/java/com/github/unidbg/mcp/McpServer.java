@@ -19,8 +19,10 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -30,6 +32,21 @@ import java.util.function.LongFunction;
 public class McpServer {
 
     private static final Logger log = LoggerFactory.getLogger(McpServer.class);
+
+    /** LOCAL EXTENSION: the version of the jar, or "unknown" when run from an unidbg source tree. */
+    static final String VERSION = readVersion();
+
+    private static String readVersion() {
+        Properties properties = new Properties();
+        try (InputStream in = McpServer.class.getResourceAsStream("/META-INF/maven/com.github.dragon/unidbg-mcp/pom.properties")) {
+            if (in != null) {
+                properties.load(in);
+            }
+        } catch (IOException e) {
+            log.warn("Cannot read the version", e);
+        }
+        return properties.getProperty("version", "unknown");
+    }
 
     private final int port;
     private final McpTools mcpTools;
@@ -388,7 +405,9 @@ public class McpServer {
 
         sessions.entrySet().removeIf(entry -> entry.getValue().isClosed());
         for (McpSession session : sessions.values()) {
-            session.sendNotification(notification);
+            if (session.wantsInfo()) {
+                session.sendNotification(notification);
+            }
         }
     }
 
@@ -454,7 +473,7 @@ public class McpServer {
             return;
         }
 
-        JSONObject response = buildJsonRpcResponse(id, rpcMethod, request.getJSONObject("params"));
+        JSONObject response = buildJsonRpcResponse(id, rpcMethod, request.get("params"), null);
 
         byte[] responseBytes = response.toJSONString().getBytes(StandardCharsets.UTF_8);
         log.debug("[MCP] /sse POST response ({}): {} bytes", rpcMethod, responseBytes.length);
@@ -515,28 +534,49 @@ public class McpServer {
             return;
         }
 
-        JSONObject response = buildJsonRpcResponse(id, method, request.getJSONObject("params"));
+        JSONObject response = buildJsonRpcResponse(id, method, request.get("params"), session);
 
         session.sendJsonRpcResponse(response);
     }
 
-    private JSONObject buildJsonRpcResponse(Object id, String method, JSONObject params) {
+    // LOCAL UB-24: JSON-RPC error codes, and a reply instead of a dropped connection when params is not an object
+    private static final int METHOD_NOT_FOUND = -32601;
+    private static final int INVALID_PARAMS = -32602;
+    private static final int INTERNAL_ERROR = -32603;
+
+    private static final class RpcException extends RuntimeException {
+        final int code;
+
+        RpcException(int code, String message) {
+            super(message);
+            this.code = code;
+        }
+    }
+
+    private static JSONObject asObject(String name, Object value) {
+        if (value != null && !(value instanceof JSONObject)) {
+            throw new RpcException(INVALID_PARAMS, name + " must be an object");
+        }
+        return value == null ? new JSONObject() : (JSONObject) value;
+    }
+
+    private JSONObject buildJsonRpcResponse(Object id, String method, Object params, McpSession session) {
         JSONObject response = new JSONObject();
         response.put("jsonrpc", "2.0");
         response.put("id", id);
         try {
-            JSONObject result = dispatch(method, params);
+            JSONObject result = dispatch(method, asObject("params", params), session);
             response.put("result", result);
         } catch (Exception e) {
             JSONObject error = new JSONObject();
-            error.put("code", -32603);
+            error.put("code", e instanceof RpcException ? ((RpcException) e).code : INTERNAL_ERROR);
             error.put("message", e.getMessage());
             response.put("error", error);
         }
         return response;
     }
 
-    private JSONObject dispatch(String method, JSONObject params) {
+    private JSONObject dispatch(String method, JSONObject params, McpSession session) {
         if ("initialize".equals(method)) {
             return handleInitialize();
         }
@@ -549,7 +589,24 @@ public class McpServer {
         if ("ping".equals(method)) {
             return new JSONObject();
         }
-        throw new RuntimeException("Unknown method: " + method);
+        if ("logging/setLevel".equals(method)) {
+            return handleSetLevel(params, session);
+        }
+        throw new RpcException(METHOD_NOT_FOUND, "Unknown method: " + method);
+    }
+
+    private static final List<String> LOG_LEVELS = Arrays.asList("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency");
+
+    /** Notifications go to SSE sessions only, all with level info. */
+    private JSONObject handleSetLevel(JSONObject params, McpSession session) {
+        int level = LOG_LEVELS.indexOf(params.getString("level"));
+        if (level < 0) {
+            throw new RpcException(INVALID_PARAMS, "level must be one of " + String.join(", ", LOG_LEVELS));
+        }
+        if (session != null) {
+            session.setWantsInfo(level <= LOG_LEVELS.indexOf("info"));
+        }
+        return new JSONObject();
     }
 
     private JSONObject handleInitialize() {
@@ -557,7 +614,7 @@ public class McpServer {
 
         JSONObject serverInfo = new JSONObject();
         serverInfo.put("name", "unidbg-mcp");
-        serverInfo.put("version", "1.0.0");
+        serverInfo.put("version", VERSION);
         result.put("serverInfo", serverInfo);
 
         JSONObject capabilities = new JSONObject();
@@ -613,15 +670,11 @@ public class McpServer {
     }
 
     private JSONObject handleToolsCall(JSONObject params) {
-        if (params == null || params.getString("name") == null) {
-            throw new IllegalArgumentException("tools/call needs params with a tool name");
-        }
         String name = params.getString("name");
-        JSONObject arguments = params.getJSONObject("arguments");
-        if (arguments == null) {
-            arguments = new JSONObject();
+        if (name == null) {
+            throw new RpcException(INVALID_PARAMS, "tools/call needs params with a tool name");
         }
-        return mcpTools.callTool(name, arguments);
+        return mcpTools.callTool(name, asObject("arguments", params.get("arguments")));
     }
 
     /**

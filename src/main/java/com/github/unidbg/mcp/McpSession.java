@@ -47,6 +47,17 @@ public class McpSession {
         sendSseEvent("message", notification.toJSONString());
     }
 
+    private volatile boolean wantsInfo = true;
+
+    /** Whether the client's logging/setLevel lets messages of level info through. */
+    boolean wantsInfo() {
+        return wantsInfo;
+    }
+
+    void setWantsInfo(boolean wantsInfo) {
+        this.wantsInfo = wantsInfo;
+    }
+
     public void sendKeepAlive() {
         write(": keep-alive\n\n");
     }

@@ -183,7 +183,7 @@ refused with a list of those it takes.
 
 | Tool | Parameters | |
 |---|---|---|
-| `check_connection` | | Architecture, backend, state and number of modules |
+| `check_connection` | | Architecture, backend, server version, state and number of modules |
 | `poll_events` | *`timeout_ms`* (10000), *`max_events`* (200) | Wait for breakpoints, results and trace output |
 | `get_threads` | | Threads and their status |
 
@@ -384,9 +384,9 @@ describes the first version of this setup and is kept for reference.
 
 The MCP server started as a copy of the one in unidbg, at commit `30911d7e`.
 This project now builds against unidbg `ed0aab74ab`. A number of bugs have been
-fixed since. The fixes are marked `LOCAL UB-nn` in the code, and the one that
-limits the server to local connections is
-[already in unidbg](https://github.com/zhkl0228/unidbg/pull/803).
+fixed since. The fixes are marked `LOCAL UB-nn` in the code. Two are also in
+unidbg by now: [local connections only](https://github.com/zhkl0228/unidbg/pull/803)
+and [assembling at the right address](https://github.com/zhkl0228/unidbg/pull/804).
 
 `pom.xml` lists unidbg's dependencies one by one because the POMs that JitPack
 generates for it are invalid, and Maven would silently skip them.
