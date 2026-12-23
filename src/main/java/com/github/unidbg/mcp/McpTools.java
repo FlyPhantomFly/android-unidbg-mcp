@@ -43,6 +43,7 @@ import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -259,7 +260,9 @@ public class McpTools {
                 continue;
             }
             JSONObject schema = ((JSONObject) tool).getJSONObject("inputSchema");
-            JSONObject error = checkNumbers(schema.getJSONObject("properties"), args);
+            JSONObject error = checkNames(name, schema.getJSONObject("properties"), args);
+            if (error != null) return error;
+            error = checkNumbers(schema.getJSONObject("properties"), args);
             if (error != null) return error;
             JSONArray required = schema.getJSONArray("required");
             if (required == null) {
@@ -269,6 +272,18 @@ public class McpTools {
                 if (args.get(param) == null && !"hex_bytes".equals(param)) { // write_memory checks its aliases itself
                     return errorResult("Missing required parameter '" + param + "'.");
                 }
+            }
+        }
+        return null;
+    }
+
+    /** LOCAL UB-22: a misspelt parameter was ignored, and the tool ran without its value. */
+    private static JSONObject checkNames(String tool, JSONObject properties, JSONObject args) {
+        for (String key : args.keySet()) {
+            boolean alias = "write_memory".equals(tool) && Arrays.asList("data", "hex_data", "bytes").contains(key);
+            if (!alias && (properties == null || !properties.containsKey(key))) {
+                return errorResult("Unknown parameter '" + key + "'. " + tool + (properties == null || properties.isEmpty() ?
+                        " takes no parameters." : " takes: " + String.join(", ", properties.keySet()) + "."));
             }
         }
         return null;
@@ -393,7 +408,7 @@ public class McpTools {
     }
 
     /**
-     * Dynarmic puts a trap instruction in place of the code under a breakpoint and restores that code when the
+     * LOCAL UB-20: Dynarmic puts a trap instruction in place of the code under a breakpoint and restores that code when the
      * breakpoint is removed, which would undo a write: lift the breakpoints in the way and set them again.
      */
     private void writeCode(long address, byte[] data) {
@@ -422,7 +437,7 @@ public class McpTools {
         }
     }
 
-    /** Adding a second breakpoint at an address leaves one behind on Dynarmic that cannot be removed. */
+    /** LOCAL UB-19: adding a second breakpoint at an address leaves one behind on Dynarmic that cannot be removed. */
     private void replaceBreakPoint(long address) {
         if (isDynarmic()) {
             emulator.attach().removeBreakPoint(codeAddress(address));
@@ -1865,6 +1880,11 @@ public class McpTools {
         } catch (Exception e) {
             return errorResult("Missing or unmapped function address: 0x" + Long.toHexString(address));
         }
+        for (MemoryMap map : emulator.getMemory().getMemoryMap()) { // so does executing data
+            if (address >= map.base && address < map.base + map.size && (map.prot & UnicornConst.UC_PROT_EXEC) == 0) {
+                return errorResult("Not executable: 0x" + Long.toHexString(address));
+            }
+        }
         return doCallFunction(address, args);
     }
 
@@ -2000,7 +2020,7 @@ public class McpTools {
     }
 
     /**
-     * Dynarmic keeps a stop that arrives just after emulation ended, and the next call would then end at once. Use
+     * LOCAL UB-21: Dynarmic keeps a stop that arrives just after emulation ended, and the next call would then end at once. Use
      * it up on a run of the return address, which holds nothing but the svc that ends a call.
      */
     private void dropPendingHalt() {

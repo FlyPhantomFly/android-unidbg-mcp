@@ -27,6 +27,8 @@ git diff --stat
 git log --oneline -5
 ```
 
+Other sessions sometimes edit or release this repo during a review. Review a frozen copy (`git archive HEAD | tar -x -C <scratch>`), and compare HEAD and `git status` again before writing the report.
+
 Record branch, HEAD, dirty/untracked files, and the exact diff reviewed. A review of a dirty tree describes that tree — say so explicitly.
 
 ### 2. Pin and upstream currency
@@ -58,6 +60,8 @@ The contract is that **every difference is a recorded one**. Match each hunk to 
 
 ### 4. Build and smoke test
 
+Build in the frozen copy: slot 1 runs the jar in this repo's `target/`.
+
 ```bash
 JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./mvnw -B -DskipTests clean package   # clean: otherwise shade repackages the old fat jar
 UNIDBG_PORT=9299 UNIDBG_LIB=/home/dragon/targets/libb794.so \
@@ -87,7 +91,7 @@ Read `references/review-checklist.md` first. Focus on changed files, then the co
 
 ### 7. Write the dated report
 
-Use `references/report-template.md`. Name the file `reports/SUMMARY-YYYY-MM-DD.md`; never overwrite an earlier summary. Add `reports/` to `.gitignore` if it is not already there.
+Use `references/report-template.md`. Name the file `reports/SUMMARY-YYYY-MM-DD.md`, with `-2`, `-3` and so on for further reviews on the same day; never overwrite an earlier summary. Proposals for improvements and extensions go into `reports/IMPROVEMENTS-YYYY-MM-DD.md`. Read the earlier ones first, so that known and new findings can be told apart. Add `reports/` to `.gitignore` if it is not already there.
 
 ### 8. Fixes (only when asked)
 

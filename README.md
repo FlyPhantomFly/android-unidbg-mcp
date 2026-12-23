@@ -176,7 +176,8 @@ pass the handle to that call.
 ## Tools
 
 There are 42. Addresses are hex strings, sizes and counts are integers, and
-parameters in *italics* are optional.
+parameters in *italics* are optional. A parameter the tool does not know is
+refused with a list of those it takes.
 
 ### Status
 
@@ -284,11 +285,12 @@ Dynarmic has a few more catches:
 - While a breakpoint is set, reading or disassembling its address shows the
   `brk` instruction that Dynarmic puts there, not the original code.
 - Native code that uses a bad address, such as `strlen(NULL)`, can take down the
-  whole server.
+  whole server. `call_function` itself refuses addresses that are not code.
 - An endless loop cannot be stopped. Restart the server.
 
 On either backend:
 
+- Floating-point arguments and results are not supported.
 - Threads started by the library take turns instead of running at the same time.
   A new thread only runs once a call waits for something, such as in
   `pthread_join`. Between calls, nothing runs. A thread that spins without ever
@@ -378,11 +380,11 @@ describes the first version of this setup and is kept for reference.
 | `src/main/java/McpServer.java` | Startup: reads the configuration, loads the library, handles JNI arguments |
 | `src/main/java/com/github/unidbg/mcp/` | The MCP server and its tools |
 | `systemd/`, `slots/` | Service units and example slot configs |
-| `.opencode/skills/` | Agent skills for using, deploying and reviewing the server; `.claude/skills/` links to them |
+| `.opencode/skills/` | Agent skills for using, deploying, reviewing and changing the server; `.claude/skills/` links to them |
 
-The MCP server started as a copy of the one in unidbg, at commit `30911d7e`,
-which is also the unidbg version this project builds against. A number of bugs
-have been fixed since. The fixes are marked `LOCAL UB-nn` in the code, and the one that
+The MCP server started as a copy of the one in unidbg, at commit `30911d7e`.
+This project now builds against unidbg `ed0aab74ab`. A number of bugs have been
+fixed since. The fixes are marked `LOCAL UB-nn` in the code, and the one that
 limits the server to local connections is
 [already in unidbg](https://github.com/zhkl0228/unidbg/pull/803).
 
@@ -400,7 +402,8 @@ python3 $P target/unidbg-mcp.jar /path/to/libfoo.so --backend dynarmic
 
 It expects Java 21 in `/usr/lib/jvm/java-21-openjdk-amd64`; use `--java` for
 another path. The 32-bit and JNI tests need sample libraries from an unidbg
-checkout and are skipped without one (`--jna`).
+checkout and are skipped without one (`--jna`). `arm64-v8a/libjnidispatch.so`
+from the same place also works as the 64-bit library.
 
 ## Credits and license
 

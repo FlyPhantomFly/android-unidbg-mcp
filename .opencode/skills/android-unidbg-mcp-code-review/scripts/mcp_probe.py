@@ -68,6 +68,11 @@ class Server:
     def atol(self, timeout=8):
         return self.tool("call_symbol", timeout, module_name="libc.so", symbol_name="atol", args=["s:42"])
 
+    def libc(self):
+        """Its address range, which depends on the target library."""
+        base, size = re.search(r"libc\.so 0x(\w+) 0x(\w+)", self.tool("list_modules")).groups()
+        return dict(begin="0x" + base, end=hex(int(base, 16) + int(size, 16)))
+
     def sym(self, name):
         return int(re.search(r"@ 0x(\w+)", self.tool("find_symbol", module_name="libc.so", symbol_name=name))[1], 16)
 
@@ -259,10 +264,13 @@ def slow_tool(s):
 
 def memory_edges(s):
     """Searches and strings next to unmapped memory."""
-    a = int(re.search(r"libc\+\+\.so\D+0x(\w+)", s.tool("list_modules"))[1], 16) + 0x9100
-    s.tool("write_memory", address=hex(a), hex_bytes="c0dec0de99887766")
-    found = [hex(a) in s.tool("search_memory", pattern="c0dec0de99887766", **where)
-             for where in (dict(module_name="libc++.so"), dict(start=hex(a - 0x8100), end=hex(a + 0x100)))]
+    found = []
+    cxx = re.search(r"libc\+\+\.so\D+0x(\w+)", s.tool("list_modules"))  # starts with a gap; not every target needs it
+    if cxx:
+        a = int(cxx[1], 16) + 0x9100
+        s.tool("write_memory", address=hex(a), hex_bytes="c0dec0de99887766")
+        found += [hex(a) in s.tool("search_memory", pattern="c0dec0de99887766", **where)
+                  for where in (dict(module_name="libc++.so"), dict(start=hex(a - 0x8100), end=hex(a + 0x100)))]
     m = int(re.search(r"0x(\w+)", s.tool("allocate_memory", size=0x3000, runtime=True))[1], 16)
     end = m
     while "Failed" not in (s.tool("read_memory", address=hex(end), size=1) or "Failed"):
@@ -272,7 +280,7 @@ def memory_edges(s):
     s.tool("write_memory", address=hex(end - 3), hex_bytes="616263")
     found.append('"abc" (3B) [readable' in s.tool("read_string", address=hex(end - 3)))
     found.append("Failed" in s.tool("read_string", address=hex(end)))
-    return all(found), f"module/range/string/unterminated string/unmapped: {found}"
+    return all(found), f"{'module/range/' if cxx else '(no libc++.so to search) '}string/unterminated string/unmapped: {found}"
 
 
 def odd_values(s):
@@ -289,8 +297,33 @@ def odd_values(s):
     return all(ok) and "0x2a" in (s.atol() or ""), f"refused: {ok}"
 
 
+def unknown_params(s):
+    """A misspelt parameter must be refused, and the documented aliases must still work."""
+    c = dict(module_name="libc.so")
+    r = [s.tool("call_symbol", symbol_name="abs", arguments=["0x5"], **c),
+         s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temp=True, **c),
+         s.tool("read_memory", address=hex(s.sym("atoi")), length=4), s.tool("list_modules", bogus="1")]
+    refused = ["Unknown parameter" in (x or "") for x in r]
+    m = re.search(r"0x\w+", s.tool("allocate_memory", size=16))[0]
+    alias = []
+    for i, name in enumerate(("hex_bytes", "data", "hex_data", "bytes")):
+        s.tool("write_memory", address=m, **{name: f"a{i}b{i}c{i}d{i}"})
+        alias.append(f"a{i}b{i}c{i}d{i}" in (s.tool("read_memory", address=m, size=4) or "").replace(" ", "").lower())
+    return all(refused + alias) and "0x2a" in (s.atol() or ""), f"refused: {refused}, aliases: {alias}"
+
+
+def call_data(s):
+    """Calling memory that is not code must not end the server; calling code must still work."""
+    heap = re.search(r"0x\w+", s.tool("allocate_memory", size=16))[0]
+    data = s.tool("call_function", address=heap) or "no reply"
+    alive = "0x2a" in (s.atol() or "")
+    f = hex(s.sym("abs"))
+    code = s.tool("call_function", address=f, args=["0x7"]) or "no reply"
+    return "Not executable" in data and alive and "0x7" in code, f"{data[:40]!r}, usable={alive}, code runs={'0x7' in code}"
+
+
 def tracing(s):
-    r = s.tool("trace_code", begin="0x12180000", end="0x12270000") or ""
+    r = s.tool("trace_code", **s.libc()) or ""
     if s.dynarmic:
         return "Failed" in r, "refused on Dynarmic"
     s.atol()
@@ -307,7 +340,7 @@ def edit_while_paused(s):
     s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="atol", temporary=True)
     s.atol()
     s.tool("poll_events", timeout_ms=2000)
-    s.tool("trace_code", begin="0x12180000", end="0x12270000")
+    s.tool("trace_code", **s.libc())
     at = s.sym("atol")
     s.tool("patch", address=hex(at + 4), assembly="mov x0, #7")
     s.tool("patch", address=hex(at + 8), assembly="ret")
@@ -436,7 +469,7 @@ def event_limit(s):
     if s.dynarmic:
         return True, "not applicable on Dynarmic"
     buf = re.search(r"0x\w+", s.tool("allocate_memory", size=0x40000))[0]
-    s.tool("trace_code", begin="0x12180000", end="0x12270000")
+    s.tool("trace_code", **s.libc())
     s.tool("call_symbol", 60, module_name="libc.so", symbol_name="memset", args=[buf, "0", "0x40000"])
     first = s.tool("poll_events", 30, timeout_ms=100) or ""
     rest = s.tool("poll_events", 30, timeout_ms=100, max_events=20000) or ""
@@ -673,7 +706,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=8)
     a = ap.parse_args()
     a.jar, a.lib = os.path.abspath(a.jar), os.path.abspath(a.lib)
-    cases = [catalog, call, loopback_only, web_origin, assemble_address, step_out_late, slow_tool, memory_edges, odd_values, patch_after_run, breakpoint_twice, patch_breakpoint,
+    cases = [catalog, call, loopback_only, web_origin, assemble_address, step_out_late, slow_tool, memory_edges, odd_values, unknown_params, call_data, patch_after_run, breakpoint_twice, patch_breakpoint,
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
              wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, threads, jni_refs, sse_leak]

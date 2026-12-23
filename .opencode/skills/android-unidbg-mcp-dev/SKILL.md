@@ -1,0 +1,61 @@
+---
+name: android-unidbg-mcp-dev
+description: Change the android-unidbg-mcp server itself. Use when the user wants to fix a bug in this repo, add or change an MCP tool or parameter, extend the runner or the probe, prepare or publish a release, or send one of the local fixes to upstream unidbg. For reviewing without changing, use android-unidbg-mcp-code-review; for using the tools on a target, unidbg-emulation; for services, slots and pin bumps, unidbg-slot-ops.
+---
+
+# Developing android-unidbg-mcp
+
+## Before editing
+
+- `git status --short` and `git log -3`. If files change that you did not touch, another session is working here: agree with the user who edits.
+- Read the newest `reports/SUMMARY-*.md` and `reports/IMPROVEMENTS-*.md` (local-only). They hold known problems, and fixes that were already tried.
+- Slot 1 runs `target/unidbg-mcp.jar`. **Build in a copy**, or you replace the jar under a running server:
+
+```bash
+D=$(mktemp -d) && git ls-files -zco --exclude-standard | xargs -0 cp --parents -Pt "$D" && cd "$D"
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./mvnw -B -q -DskipTests clean package   # without clean, the old jar is packed into the new one
+```
+
+## How a tool call runs
+
+`callTool` checks the arguments, then queues the work for the debugger thread, which is the only thread that may touch the emulator. The tools in `isExecutionTool` run on the HTTP thread instead, so that they work while a call is running; they must not touch the emulator directly.
+While a call is paused at a breakpoint, queued work runs nested inside that call. Test every change to `McpServer.java` in three states: idle, paused, and over the 30 s limit.
+
+## Add or change a tool
+
+1. Schema in `getToolSchemas`, a `case` in `dispatchTool`, and the method.
+2. **A parameter is required unless its description contains the word "optional" or "default".** The schema and the check are both derived from that text.
+3. Hex values are `string` parameters. JSON numbers are refused there, because `16` would be read as `0x16`.
+4. Check everything that reaches native code: sizes, null, mapped, executable. Unicorn, Dynarmic and Keystone abort the whole JVM on bad input.
+5. Refuse with `errorResult` what a backend cannot do. Dynarmic has no tracing and no single steps.
+6. Anything set for one call (hooks, step breakpoints, traces) is removed in the `finally` of `doCallFunction`.
+7. Write to code only through `writeCode`; it drops translated code and lifts Dynarmic's breakpoints.
+8. Update together: the README catalog and tool count, `catalog` in the probe, `buildInstructions` in `McpServer.java`, and the `unidbg-emulation` skill if its use changes.
+
+A fix in `com/github/unidbg/mcp` for something upstream also has gets a `LOCAL UB-nn` comment and an entry in `docs/UPSTREAM-BUGS.md` (local-only). An addition gets `LOCAL EXTENSION`.
+
+## Test
+
+Add a probe case that **fails on the previous release**, and confirm that it does. Then run all cases on both backends:
+
+```bash
+P=.opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py
+L=~/github/unidbg/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so   # or any 64-bit target
+python3 $P target/unidbg-mcp.jar $L --jobs 5
+python3 $P target/unidbg-mcp.jar $L --jobs 4 --backend dynarmic
+```
+
+A case gets its own server. Do not hard-code addresses, which depend on the target: use `s.sym(name)` and `s.libc()`. Case names go into the list in `main`. For timing bugs, repeat the case under load; one pass proves little.
+
+## Release (only when the user asks)
+
+1. Set `<version>` in `pom.xml`: patch for fixes, minor for new abilities or a new pin.
+2. Build from clean in a copy of the commit. Run the probe on both backends, and also on Java 11, the oldest supported (`--java`). `jni_refs` and `sse_leak` need `jmap` and `jstack` and show `ERROR` if that Java lacks them.
+3. Commit, push, then an annotated tag: `git tag -a vX.Y.Z -m "vX.Y.Z - short summary"`. No AI attribution anywhere.
+4. The GitHub release has two assets: `unidbg-mcp-X.Y.Z.jar` and `SHA256SUMS`. Notes: Fixed, Changed (what now behaves differently), Run.
+5. Download the asset again and compare its checksum with the tested jar.
+6. Update the slot as described in `unidbg-slot-ops`. That discards its state, so ask first.
+
+## Send a fix upstream (only when the user asks)
+
+Take one entry from `docs/UPSTREAM-BUGS.md`, search upstream for duplicates, and branch from upstream `master`, never from `deployment`. Leave out `LOCAL UB` comments and everything that serves only this repo. Record the PR in the table. After a merge, the local version goes at the next pin bump.

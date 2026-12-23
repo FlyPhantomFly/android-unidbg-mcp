@@ -36,6 +36,14 @@ ss -tnH state close-wait 'sport = :9239' | wc -l     # leaked SSE clients
 4. Check the journal for `loaded <path> at 0x...` and `listening on ...`.
 5. Register a new slot in **both** clients: `~/.config/opencode/opencode.json` and `~/.claude/mcp/<name>.json`, each running `npx -y mcp-remote http://127.0.0.1:PORT/sse`.
 
+## Update a slot to a new version
+
+1. Get the jar: a release asset, checked against its `SHA256SUMS`, or a clean build made in a copy of the repo.
+2. Keep the old one: `cp target/unidbg-mcp.jar /tmp/unidbg-mcp-old.jar`.
+3. Put the new jar at `target/unidbg-mcp.jar` and restart the slot straight away. Every running standalone slot uses this file, so restart them all.
+4. If the unit changed (`diff systemd/unidbg-mcp@.service ~/.config/systemd/user/`), copy it and run `systemctl --user daemon-reload` before the restart.
+5. Check the journal for `loaded` and `listening`, then call a libc function such as `atoi`.
+
 ## Bump the unidbg pin
 
 1. List the commits: `git -C ~/github/unidbg log --oneline <old>..origin/master`. iOS-only or CI-only changes need no bump.
@@ -43,4 +51,4 @@ ss -tnH state close-wait 'sport = :9239' | wc -l     # leaked SSE clients
 3. Set `unidbg.version` in `pom.xml`, merge upstream changes to `com/github/unidbg/mcp` between the two commits into the local copy, and match the explicit dependency versions. Do **not** overwrite the local copy: it carries fixes marked `LOCAL UB-nn` (details in the local-only `docs/UPSTREAM-BUGS.md`, if present). For each bug upstream has fixed, drop the local fix and update that file.
 4. A standalone slot runs from `target/unidbg-mcp.jar`, so build in a separate copy, or restart the slot right after building. Build from clean (`./mvnw -B clean package`); without `clean`, shade repackages the previous fat jar.
 5. Run `.opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py target/unidbg-mcp.jar <lib>` with each `--backend`. Every case must print `OK`.
-6. Update every mention of the old sha: `grep -rn <old> README.md pom.xml .opencode`.
+6. Update every mention of the old sha: `grep -rn <old> README.md pom.xml .opencode docs`. The README names two: the commit the MCP sources were first copied from, which stays, and the one the project builds against.

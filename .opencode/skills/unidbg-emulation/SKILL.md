@@ -1,11 +1,11 @@
 ---
 name: unidbg-emulation
-description: Drive the unidbg MCP server to run Android ARM64 native code off-device. Use whenever unidbg tools (check_connection, call_function, call_symbol, add_breakpoint_by_offset, patch, trace_code, poll_events) are available and the user wants to call or emulate a function in a .so, dump or patch emulated memory, replay a device capture, or compare emulation with a device. Also use when an unidbg tool hangs, a breakpoint never fires, or a patch has no effect. For starting, restarting or retargeting a slot, use unidbg-slot-ops.
+description: Drive the unidbg MCP server to run Android ARM and ARM64 native code off-device. Use whenever unidbg tools (check_connection, call_function, call_symbol, add_breakpoint_by_offset, patch, trace_code, poll_events) are available and the user wants to call or emulate a function in a .so, dump or patch emulated memory, replay a device capture, or compare emulation with a device. Also use when an unidbg tool hangs, a breakpoint never fires, or a patch has no effect. For starting, restarting or retargeting a slot, use unidbg-slot-ops.
 ---
 
 # Emulating with the unidbg MCP server
 
-Behaviour below was measured on 2026-12-21. A slot running an older build (before 2026-12-21, or an overlay without the local sources) lacks these fixes: there, breakpoints hang the slot and patches to already-run code are silently ignored. If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.3.2 (2026-12-22). No tool reports the server's version; `serverInfo` always says 1.0.0. Signs of an older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
@@ -13,12 +13,12 @@ Behaviour below was measured on 2026-12-21. A slot running an older build (befor
 2. `list_modules`: take the target's base from here. Only offsets carry over between unidbg, IDA and a device.
 3. Work strictly one call at a time.
 
-## Breakpoint loop (Unicorn2)
+## Breakpoint loop
 
 1. `add_breakpoint_by_offset` (IDA offset) or `add_breakpoint_by_symbol`.
 2. `call_function` / `call_symbol`. It returns the result, or `PAUSED at 0x...` if a breakpoint was hit.
 3. While paused: `get_registers`, `read_memory`, `get_callstack`, `patch`, `trace_code`. `call_*` is refused until the current call finishes.
-4. `continue_execution`, `step_into`, `step_over`, `step_out`, `next_block` or `step_until_mnemonic`.
+4. `continue_execution`, `step_into`, `step_over`, `step_out`, `next_block` or `step_until_mnemonic`. On Dynarmic only `continue_execution` and `step_out` work.
 5. `poll_events` until `breakpoint_hit` (back to 3) or `call_completed`, which holds the return value. One poll may return only the first few events, so repeat it.
 
 Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUSED` before resuming.
@@ -34,11 +34,16 @@ Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUS
 | Tracing a wide range | Every instruction is an event. Trace one function; the trace ends with the call. Beyond 10,000 unpolled events, later ones are dropped and counted. A poll returns 200 events (`max_events`) and says how many are waiting; poll on until `call_completed`. |
 | `Call FAILED` | The native code crashed or needed a Java method unidbg lacks. The slot journal names it. |
 | `read_memory` over 1 MiB is refused | Read in chunks. |
+| A call returns nonsense, or an option has no effect | v1.3.1 and older ignore misspelt parameters without a word; newer versions refuse them. The list is called `args`, not `arguments`. |
+| Dynarmic: the server is gone after a call | Native code used a bad pointer, or (v1.3.1 and older) the address was not code. Call only addresses inside a module's code, and prefer Unicorn2 while exploring: there the same mistake is just an error. |
+| A stop where you set no breakpoint | `step_over` or `step_out` was interrupted by a breakpoint, and its own stop was still waiting. Continue. |
+| "No call is in progress", yet something is paused | `allocate_memory` or `free_memory` hit a breakpoint inside `malloc` or `free`. Use `continue_execution`. |
 | A thread the library started has done nothing yet | Threads run only while a call waits, e.g. in `pthread_join`. `get_threads` lists them. |
 
 ## Arguments
 
-Every element of `args` is a string, and bare numbers are **hex**: `"10"` is 16.
+Every element of `args` is a string, and bare numbers are **hex**: `"10"` is 16. JSON numbers are refused.
+Floating-point arguments and results are not supported: there is no format for them, and no tool reads the D, S or Q registers.
 `"s:text"` is a C string, `"b:48656c"` is bytes, `"null"` is NULL.
 
 For an output buffer: `allocate_memory` → pass its address → `read_memory` → `free_memory`.
