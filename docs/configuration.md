@@ -1,0 +1,190 @@
+# Configuration
+
+- [Settings](#settings)
+- [Connecting a client](#connecting-a-client)
+- [Choosing a backend](#choosing-a-backend)
+- [Limitations](#limitations)
+- [Security](#security)
+- [Building from source](#building-from-source)
+- [Building against your own unidbg](#building-against-your-own-unidbg)
+
+## Settings
+
+You can give the library and port on the command line:
+
+```bash
+java -jar unidbg-mcp-<version>.jar /path/to/libfoo.so 9240
+```
+
+Or use environment variables. If you set both, the command line wins.
+
+| Argument | Variable | Default | Meaning |
+|---|---|---|---|
+| 1st | `UNIDBG_LIB` | none | The library to load |
+| 2nd | `UNIDBG_PORT` | `9239` | The port to listen on |
+| | `UNIDBG_BACKEND` | `unicorn2` | `unicorn2` or `dynarmic`, see [Choosing a backend](#choosing-a-backend) |
+| | `UNIDBG_TRACE_DIR` | temporary directory | Where `trace_to_file` puts its files. Created if missing |
+
+For example:
+
+```bash
+UNIDBG_BACKEND=dynarmic java -jar unidbg-mcp-<version>.jar /path/to/libfoo.so
+```
+
+The server detects by itself whether the library is 32-bit or 64-bit.
+
+Without a library it still starts, but there is nothing to call, not even
+`libc.so`.
+
+You cannot switch libraries while the server runs. Restart it with another path,
+or run several servers on different ports. The
+[service guide](unidbg-mcp-setup.md) shows how to manage several.
+
+If the library, port number or backend is not valid, the server exits with code 2
+and prints the reason.
+
+## Connecting a client
+
+The address is `http://127.0.0.1:9239/sse`, with your own port if you changed it.
+
+**Claude Code** connects directly:
+
+```bash
+claude mcp add --transport http unidbg http://127.0.0.1:9239/sse
+```
+
+**OpenCode** uses `mcp-remote`, a small bridge that needs Node.js. Add this to the
+`mcp` block of `~/.config/opencode/opencode.json` and restart OpenCode:
+
+```json
+"unidbg": {
+  "type": "local",
+  "command": ["npx", "-y", "mcp-remote", "http://127.0.0.1:9239/sse"],
+  "enabled": true,
+  "timeout": 60000
+}
+```
+
+OpenCode also has a `remote` type of its own. When this project was set up, it
+connected but offered no tools
+([issue 9425](https://github.com/anomalyco/opencode/issues/9425), since closed).
+
+**Other clients** that support HTTP can use the address as it is. For those that
+only start local programs (stdio), use the same `npx` command as above.
+
+To check the connection, ask the agent to run `check_connection` and
+`list_modules`.
+
+Several clients can use one server, but they share a single emulator. They see
+each other's breakpoints and patches, and each event goes to whichever client
+asks first. To work independently, give each its own server.
+
+## Choosing a backend
+
+The backend emulates the processor. **Unicorn2** is the default and supports every
+tool. Use it unless you have a reason not to.
+
+**Dynarmic** can call functions, work with memory, patch code, stop at breakpoints
+and step out of a function. It cannot trace or do any other kind of step. Consider
+it when a function you already understand runs too slowly.
+
+It also has some catches:
+
+- While a breakpoint is set, reading or disassembling its address shows a `brk`
+  instruction, which Dynarmic puts there, and not the original code.
+- Native code that uses a bad address, such as `strlen(NULL)`, can take down the
+  whole server. On Unicorn2, the call just fails.
+- An endless loop cannot be stopped. Restart the server.
+- If Dynarmic meets an instruction it cannot run, the call pauses for good. You
+  can still read memory and registers, but then you have to restart the server.
+
+## Limitations
+
+These apply to both backends unless noted.
+
+**Calls**
+
+- One call at a time.
+- A call that is stopped or crashes while it holds a lock leaves it locked, for
+  example inside `malloc`. Later calls that need the lock fail until you restart
+  the server.
+- On 64-bit targets, a call takes at most 8 floating-point arguments.
+
+**Java**
+
+- Java methods that unidbg does not implement make the call fail. If `JNI_OnLoad`
+  needs one, the server prints a warning and starts anyway.
+
+**Threads**
+
+- Threads started by the library take turns. A new one runs only once a call waits
+  for something, such as in `pthread_join`. Between calls, nothing runs.
+- A thread that loops without ever waiting blocks the call. `stop_execution` ends
+  it.
+
+**Registers on 32-bit targets**
+
+- `D16` to `D31` cannot be read or changed.
+- On Dynarmic, no floating-point register can. Floating-point arguments and
+  results still work.
+
+**State**
+
+- Everything is lost on a restart: breakpoints, patches and memory.
+
+The project is tested on Linux x86_64 only, with Java 11, 17, 21 and 25.
+
+## Security
+
+- The server listens on 127.0.0.1 only and rejects requests from web pages. Other
+  computers cannot reach it.
+- It has no login. Any program on your machine can use it.
+- unidbg is not a sandbox. Loading a library already runs some of its code. Use a
+  disposable virtual machine for anything you don't trust.
+- Trace files can contain keys and other secrets from the emulated memory. Only
+  your user can read them, but nothing deletes them for you.
+
+## Building from source
+
+You need Java 11 or newer and git. You don't need Maven or a copy of unidbg.
+
+```bash
+git clone https://github.com/FlyPhantomFly/android-unidbg-mcp.git
+cd android-unidbg-mcp
+./mvnw -B -DskipTests clean package
+```
+
+The result is `target/unidbg-mcp.jar`. The first build downloads unidbg from
+JitPack, so it takes longer.
+
+Keep the `clean`. Without it, a rebuild packs the old jar into the new one.
+
+## Building against your own unidbg
+
+This is only for people who change unidbg itself. You can run the server from an
+unidbg source tree, without the jar. These commands assume that unidbg is in
+`~/github/unidbg` and this repo in `~/github/android-unidbg-mcp`.
+
+Build unidbg once:
+
+```bash
+cd ~/github/unidbg
+./mvnw install -DskipTests -Dgpg.skip=true
+```
+
+Copy the server into it, and compile:
+
+```bash
+cd ~/github/android-unidbg-mcp
+cp -r src/main/java/com/github/unidbg/mcp ~/github/unidbg/unidbg-api/src/main/java/com/github/unidbg/
+cp src/main/java/McpServer.java ~/github/unidbg/unidbg-android/src/test/java/
+
+cd ~/github/unidbg/unidbg-android
+../mvnw test-compile -Dmaven.test.skip=false
+```
+
+Don't skip the copy. unidbg has its own version of the MCP server, which lacks the
+fixes made here. Copy again after every update of this repo.
+
+To run it as a service, see
+[Run from an unidbg source tree](unidbg-mcp-setup.md#run-from-an-unidbg-source-tree).
