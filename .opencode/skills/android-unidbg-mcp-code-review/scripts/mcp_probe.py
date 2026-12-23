@@ -80,7 +80,7 @@ class Server:
 
 def catalog(s):
     n = len(s.rpc("tools/list")["result"]["tools"])
-    return n == 46, f"{n} tools (README says 46)"
+    return n == 48, f"{n} tools (README says 48)"
 
 
 def call(s):
@@ -1309,6 +1309,88 @@ def reset_busy(s):
     return all(ok) and not wrong and "0x2a" in s.atol(), f"{sum(ok)} resets, {len(calls)} calls meanwhile, {refused} refused as busy, wrong: {wrong[:2]}"
 
 
+def snapshot(s):
+    """restore_snapshot undoes everything native: memory, code, heap, mappings, protections, threads, locks. Any number of times."""
+    c = dict(module_name="libc.so")
+    call = lambda f, *a: s.tool("call_symbol", 10, symbol_name=f, args=list(a), **c) or "no reply"
+    ret = lambda text: int(re.search(r"ret=0x(\w+)", text)[1], 16)
+    first = lambda text: re.search(r"0x\w+", text)[0]
+    arm = s.sym("atol") % 2
+    back = lambda: s.tool("restore_snapshot", 20) or ""
+    seen = {"none yet": "no snapshot" in back()}
+    big = 1 << 20
+    # both kinds of block from before must survive, also being freed
+    heap, mapped = first(s.tool("allocate_memory", data="11" * 32)), first(s.tool("allocate_memory", data="22" * 32, runtime=True))
+    s.tool("add_breakpoint_by_symbol", symbol_name="strtol", **c)
+    maps, regs = s.tool("list_memory_map"), s.tool("get_registers")
+    saved = s.tool("save_snapshot", 20) or ""
+    seen["saved"] = saved.startswith("Saved")
+    code = s.tool("read_memory", address=hex(s.sym("atoi") & ~1), size=32)
+    rounds = []
+    same = set()
+    for i in range(6):
+        ok = []
+        # the heap hands out the same blocks again: its state is really back
+        same.add((ret(call("malloc", "64")), ret(call("malloc", hex(big))), ret(call("malloc", hex(big * 4)))))
+        s.tool("write_memory", address=heap, hex_bytes="ff" * 32)
+        s.tool("free_memory", address=mapped)
+        s.tool("free_memory", address=heap)
+        new = first(s.tool("allocate_memory", size=big, runtime=True))
+        call("mprotect", hex(s.sym("atoi") & ~0xfff), "1000", "0" if i % 2 else "7")  # splits the mapping of the code
+        s.tool("patch", address=hex(s.sym("atoi")), assembly="movs r0, #7" if arm else "mov x0, #7")
+        s.tool("patch", address=hex(s.sym("atoi") + (2 if arm else 4)), assembly="bx lr" if arm else "ret")
+        ok.append(i % 2 == 1 or "ret=0x7" in call("atoi", "s:42"))
+        ok.append(s.tool("list_memory_map") != maps)
+        r = back()
+        ok.append(r.startswith("Restored"))
+        ok.append(s.tool("list_memory_map") == maps and s.tool("get_registers") == regs)
+        ok.append("11 11 11" in s.tool("read_memory", address=heap, size=16) and "22 22 22" in s.tool("read_memory", address=mapped, size=16))
+        ok.append("2 active" in s.tool("list_allocations") and "11 11" not in (s.tool("read_memory", address=new, size=16) or ""))
+        ok.append(s.tool("read_memory", address=hex(s.sym("atoi") & ~1), size=32) == code)
+        ok.append("PAUSED" in s.atol() and "PAUSED" not in (s.tool("save_snapshot") or "") and "paused" in back())  # the breakpoint is kept
+        s.tool("continue_execution")
+        ok.append("0x2a" in s.drain())
+        rounds.append(ok)
+    seen["6 rounds"] = all(all(x) for x in rounds)
+    seen["same heap"] = len(same) == 1
+    # a lock left behind, and a thread that was never joined
+    s.tool("remove_breakpoint", address=hex(s.sym("strtol") & ~1))
+    unlock = s.sym("pthread_mutex_unlock")
+    s.tool("add_breakpoint", address=hex(unlock))
+    call("strdup", "s:" + "x" * 3000)
+    s.tool("stop_execution")
+    s.drain()
+    s.tool("remove_breakpoint", address=hex(unlock & ~1))
+    locked = "nothing can release" in call("strdup", "s:" + "x" * 3000)
+    back()
+    seen["lock"] = locked and "ret=0x" in call("strdup", "s:" + "x" * 3000)
+    call("pthread_create", mapped, "null", hex(s.sym("labs")), "0x5")
+    waiting = "created" in s.tool("get_threads") and "threads of its own" in (s.tool("save_snapshot") or "")
+    back()
+    seen["thread"] = waiting and "No threads" in s.tool("get_threads") and "0x2a" in s.atol()
+    for _ in range(3):  # and new threads still work
+        call("pthread_create", mapped, "null", hex(s.sym("labs")), "0x5")
+        h = re.findall(r"0x\w+", s.tool("read_typed", address=mapped, type="pointer"))[1]
+        seen["thread"] = seen["thread"] and "ret=0x0" in call("pthread_join", h, "null")
+        back()
+    s.tool("reset_emulator", 30)
+    seen["gone after reset"] = "no snapshot" in back() and "0x2a" in s.atol()
+    wrong = [[k for k, v in enumerate(x) if not v] for x in rounds]
+    return all(seen.values()), f"{ {k: v for k, v in seen.items() if not v} } rounds: {wrong}, {saved!r}"
+
+
+def snapshot_speed(s):
+    """It is meant for many inputs in a row."""
+    s.tool("save_snapshot", 20)
+    start = time.time()
+    good = 0
+    for i in range(100):
+        r = s.tool("call_symbol", module_name="libc.so", symbol_name="strdup", args=[f"s:{i:05}"]) or ""
+        good += f"{i:05}" in r and "Restored" in (s.tool("restore_snapshot", 20) or "")
+    took = (time.time() - start) * 10
+    return good == 100 and took < 150, f"{good} of 100 rounds, {took:.0f} ms each"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("jar"); ap.add_argument("lib")
@@ -1327,7 +1409,7 @@ def main():
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
              protocol, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
              lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr,
-             reset, load_other, reset_busy]
+             reset, load_other, reset_busy, snapshot, snapshot_speed]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 
@@ -1336,7 +1418,7 @@ def main():
     jobs += [("bad_config", bad_config, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
     jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth,
-                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset)]
+                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot)]
     jobs.append(("load_hangs", load_hangs, jna("arm64-v8a")))
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]
 

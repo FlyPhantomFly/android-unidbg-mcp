@@ -932,6 +932,7 @@ public class McpServer {
                 "- Use read_string/read_std_string/read_typed/read_pointer for structured data.\n" +
                 "- find_symbol only has .dynsym/exports. For stripped symbols: address = module_base + IDA_offset.\n" +
                 "- allocate_memory: malloc when stopped (efficient), mmap when running (page-aligned). free_memory to release.\n" +
+                "- To try many inputs from the same state: save_snapshot, call, restore_snapshot, call, ...\n" +
                 (canSwitchTarget() ? "- reset_emulator starts afresh with the same library, load_library with another one. Both discard breakpoints, patches and memory.\n" : "") +
                 "- iOS: dump_objc_class/dump_gpb_protobuf call ObjC runtime internally, WILL modify registers/stack.";
     }

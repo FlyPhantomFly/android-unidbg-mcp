@@ -72,6 +72,7 @@ import java.util.concurrent.Callable;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongFunction;
+import java.util.function.LongPredicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -159,6 +160,9 @@ public class McpTools {
         try {
             if (activeTraceFile != null) {
                 activeTraceFile.discard();
+            }
+            if (snapshot != null) {
+                snapshot.close();
             }
             emulator.close();
         } catch (IOException | RuntimeException e) {
@@ -308,6 +312,10 @@ public class McpTools {
         tools.add(toolSchema("free_memory", "Free memory allocated via allocate_memory.",
                 param("address", "string", "Hex address to free")));
         tools.add(toolSchema("list_allocations", "List active allocations from allocate_memory."));
+
+        tools.add(toolSchema("save_snapshot", "Save memory, mappings and registers, to go back to with restore_snapshot. One snapshot is kept: saving again replaces it. Not while a call is paused."));
+        tools.add(toolSchema("restore_snapshot", "Go back to the saved snapshot, any number of times: undoes writes, patches, allocations and mappings since. " +
+                "Breakpoints stay. Java objects, open files and signal handlers are not restored. Not while a call is paused."));
 
         if (server.canSwitchTarget()) {
             tools.add(toolSchema("reset_emulator", "Start afresh: load the current library again, from disk, into a new emulator. Discards breakpoints, patches, memory and Java objects. " +
@@ -628,29 +636,36 @@ public class McpTools {
      * breakpoint is removed, which would undo a write: lift the breakpoints in the way and set them again.
      */
     private void writeCode(long address, byte[] data) {
-        Debugger debugger = emulator.attach();
-        Map<Long, BreakPoint> lifted = new LinkedHashMap<>();
-        if (isDynarmic()) {
-            debugger.getBreakPoints().forEach((at, breakPoint) -> {
-                if (at < address + data.length && at + 4 > address) {
-                    lifted.put(at, breakPoint);
-                }
-            });
-            lifted.keySet().forEach(debugger::removeBreakPoint);
-        }
+        Map<Long, BreakPoint> lifted = isDynarmic() ? liftBreakPoints(at -> at < address + data.length && at + 4 > address) : Collections.emptyMap();
         try {
             emulator.getBackend().mem_write(address, data);
             codeChanged(address, address + data.length);
         } finally {
-            lifted.forEach((at, old) -> {
-                BreakPoint breakPoint = debugger.addBreakPoint(old.isThumb() ? at | 1 : at, old.getCallback());
-                breakPoint.setTemporary(old.isTemporary());
-                if (stepBreakPoints.get(at) == old) {
-                    stepBreakPoints.put(at, breakPoint);
-                }
-                breakPointAdded(at);
-            });
+            setAgain(lifted);
         }
+    }
+
+    private Map<Long, BreakPoint> liftBreakPoints(LongPredicate which) {
+        Debugger debugger = emulator.attach();
+        Map<Long, BreakPoint> lifted = new LinkedHashMap<>();
+        debugger.getBreakPoints().forEach((at, breakPoint) -> {
+            if (which.test(at)) {
+                lifted.put(at, breakPoint);
+            }
+        });
+        lifted.keySet().forEach(debugger::removeBreakPoint);
+        return lifted;
+    }
+
+    private void setAgain(Map<Long, BreakPoint> lifted) {
+        lifted.forEach((at, old) -> {
+            BreakPoint breakPoint = emulator.attach().addBreakPoint(old.isThumb() ? at | 1 : at, old.getCallback());
+            breakPoint.setTemporary(old.isTemporary());
+            if (stepBreakPoints.get(at) == old) {
+                stepBreakPoints.put(at, breakPoint);
+            }
+            breakPointAdded(at);
+        });
     }
 
     /** LOCAL UB-19: adding a second breakpoint at an address leaves one behind on Dynarmic that cannot be removed. */
@@ -847,6 +862,8 @@ public class McpTools {
             case "allocate_memory": return allocateMemory(args);
             case "free_memory": return freeMemory(args);
             case "list_allocations": return listAllocations();
+            case "save_snapshot": return saveSnapshot();
+            case "restore_snapshot": return restoreSnapshot();
             case "reset_emulator": return server.switchTarget(null);
             case "load_library": return server.switchTarget(args.getString("path"));
             case "inspect_objc_msg": return inspectObjcMsg();
@@ -2830,6 +2847,63 @@ public class McpTools {
                     errorResult("Failed to free memory at 0x" + Long.toHexString(address) + ": " + exMsg(e));
         } finally {
             if (!alloc.runtime) callEnded();
+        }
+    }
+
+    private Snapshot snapshot;
+    private Map<Long, Allocation> snapshotBlocks;
+
+    /** LOCAL EXTENSION, see {@link Snapshot}. */
+    private JSONObject saveSnapshot() {
+        if (emulator.isRunning()) {
+            return errorResult("A call is paused. End it with continue_execution or stop_execution first.");
+        }
+        try {
+            Snapshot[] saved = new Snapshot[1];
+            withoutBreakPoints(() -> saved[0] = new Snapshot(emulator));
+            if (snapshot != null) {
+                snapshot.close();
+            }
+            snapshot = saved[0];
+            snapshotBlocks = new LinkedHashMap<>(allocatedBlocks);
+            return textResult("Saved " + (snapshot.size() >> 10) + " KiB in " + snapshot.count() + " mappings. restore_snapshot goes back to this point.");
+        } catch (OutOfMemoryError e) {
+            return errorResult("Failed to save a snapshot: not enough Java memory, start the server with a larger -Xmx. " + (snapshot == null ? "There is none." : "The previous one is still there."));
+        } catch (RuntimeException e) {
+            return errorResult("Failed to save a snapshot: " + exMsg(e) + ". " + (snapshot == null ? "There is none." : "The previous one is still there."));
+        }
+    }
+
+    private JSONObject restoreSnapshot() {
+        if (snapshot == null) {
+            return errorResult("There is no snapshot. Take one with save_snapshot; reset_emulator and load_library discard it.");
+        }
+        if (emulator.isRunning()) {
+            return errorResult("A call is paused. End it with continue_execution or stop_execution first.");
+        }
+        try {
+            snapshot.checkRestorable();
+        } catch (IllegalStateException e) {
+            return errorResult("Cannot restore the snapshot: " + exMsg(e) + ". Nothing was changed.");
+        }
+        try {
+            String[] undone = new String[1];
+            withoutBreakPoints(() -> undone[0] = snapshot.restore(this::codeChanged));
+            allocatedBlocks.clear();
+            allocatedBlocks.putAll(snapshotBlocks);
+            return textResult("Restored: " + undone[0] + " undone. Breakpoints were kept.");
+        } catch (RuntimeException e) {
+            return errorResult("Restoring failed halfway: " + exMsg(e) + ". The state is unreliable now: use reset_emulator.");
+        }
+    }
+
+    /** LOCAL UB-20: Dynarmic's breakpoints are instructions in the code. */
+    private void withoutBreakPoints(Runnable body) {
+        Map<Long, BreakPoint> lifted = isDynarmic() ? liftBreakPoints(address -> true) : Collections.emptyMap();
+        try {
+            body.run();
+        } finally {
+            setAgain(lifted);
         }
     }
 

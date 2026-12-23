@@ -5,7 +5,7 @@ description: Drive the unidbg MCP server to run Android ARM and ARM64 native cod
 
 # Emulating with the unidbg MCP server
 
-Behaviour below is that of v1.5.0 (2026-12-23). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.6.0 (2026-12-23). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
@@ -61,6 +61,13 @@ JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass 
 - `load_library` with an absolute path on the server's machine switches to another library, 32 or 64-bit. If it fails, nothing changes. A restart of the slot goes back to its configured library.
 - Afterwards take addresses from `list_modules` again. A `WARNING` in the reply means that part of the library's setup did not run.
 - Neither helps if a loop on Dynarmic is running or Dynarmic says "restart the server": restart the slot. On Dynarmic, a library that crashes while loading ends the server; try it on Unicorn2 first.
+
+## Many inputs from the same state (v1.6.0 and newer)
+
+- `save_snapshot` once, then for each input: call, read the result, `restore_snapshot`. A restore takes milliseconds and undoes memory, patches, allocations, mappings, new threads and locks. Breakpoints stay.
+- One snapshot is kept. Neither tool works while a call is paused; `reset_emulator` and `load_library` discard the snapshot.
+- Not restored: Java objects, open files and their positions, signal handlers. If the code keeps state there, use `reset_emulator`.
+- Refused if the library has threads of its own when saving, or loaded or unloaded libraries since. Set up everything first, then save.
 
 ## Finding and following code (v1.4.0 and newer)
 
