@@ -918,6 +918,106 @@ def trace_file(s):
     return all(seen.values()), f"{len(whole)} instructions, wrong: {[k for k, v in seen.items() if not v]}"
 
 
+def temporary_over_permanent(s):
+    """The permanent breakpoint must survive, whichever tool adds the temporary one."""
+    c = dict(module_name="libc.so")
+    at, base = s.sym("atol"), int(s.libc()["begin"], 16)
+    arm32 = "r1=" in s.atol()
+    code = at & ~1 if arm32 else at
+    s.tool("add_breakpoint", address=hex(at))
+    said = [s.tool("add_breakpoint", address=hex(at), temporary=True), s.tool("add_breakpoint_by_symbol", symbol_name="atol", temporary=True, **c),
+            s.tool("add_breakpoint_by_offset", offset=hex(at - base), temporary=True, **c)]
+    hits = 0
+    for _ in range(3):
+        hits += "PAUSED" in s.atol()
+        s.tool("continue_execution")
+        s.drain()
+    s.tool("remove_breakpoint", address=hex(code))
+    s.tool("add_breakpoint", address=hex(at), temporary=True)
+    s.tool("add_breakpoint", address=hex(at))  # the other way round: now permanent
+    upgraded = "[temporary]" not in s.tool("list_breakpoints")
+    s.tool("remove_breakpoint", address=hex(code))
+    s.tool("add_breakpoint", address=hex(at), temporary=True)
+    once = "PAUSED" in s.atol()
+    s.tool("continue_execution")
+    s.drain()
+    once = once and "0x2a" in s.atol()
+    return hits == 3 and upgraded and once and all("permanent" in x for x in said), f"{hits} of 3 hits, upgraded={upgraded}, temporary alone hits once={once}"
+
+
+def pointer_depth(s):
+    """A pointer to itself is an endless chain."""
+    at = re.search(r"0x\w+", s.tool("allocate_memory", size=16))[0]
+    width = 4 if "r1=" in s.atol() else 8
+    s.tool("write_memory", address=at, hex_bytes=int(at, 16).to_bytes(width, "little").hex())
+    refused = [s.tool("read_pointer", 4, address=at, depth=d) for d in (257, 2000000, -1, 1 << 32)]
+    r = s.tool("read_pointer", address=at, depth=256) or ""
+    ok = all(x and "between 0 and 256" in x for x in refused) and "[256]" in r and "[1]" in s.tool("read_pointer", address=at)
+    return ok, f"{refused[1]!r}, 256 levels={'[256]' in r}"
+
+
+def args_as_text(s):
+    f = lambda a: s.tool("call_symbol", module_name="libc.so", symbol_name="atol", args=a)
+    good = f('["s:42"]')  # the list as JSON text, as some clients send it
+    bad = [f("s:42"), f("[16]"), f([None]), f([["s:42"]]), f({"a": "s:42"}), f(True), f("[")]
+    ok = "0x2a" in good and all(x and "ret=" not in x and "strings" in x for x in bad)
+    return ok, f"text list {good!r}, others {bad[0]!r}, {bad[1]!r}"
+
+
+def abandoned_poll(s):
+    """A client that gives up on poll_events must not cost the next one its event."""
+    poll = {"name": "poll_events", "arguments": {"timeout_ms": 20000}}
+    post = lambda method, params, id=None: json.dumps({"jsonrpc": "2.0", "method": method, "params": params, **({"id": id} if id else {})}).encode()
+    http = lambda data, path="/sse": urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{s.port}{path}", data, {"Content-Type": "application/json"}), timeout=25)
+    s.tool("add_breakpoint", address=hex(s.sym("atol")))
+
+    def event_after(give_up):
+        s.atol()
+        s.tool("poll_events", timeout_ms=300)  # the breakpoint
+        give_up()
+        s.tool("continue_execution")
+        time.sleep(0.3)
+        return "call_completed" in (s.tool("poll_events", timeout_ms=1000) or "")
+
+    def close():
+        for _ in range(3):
+            with socket.create_connection(("127.0.0.1", s.port)) as c:
+                data = post("tools/call", poll, 7)
+                c.sendall(b"POST /sse HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(data) + data)
+                time.sleep(0.2)
+
+    def cancel():
+        waiting.append(pool.submit(lambda: json.load(http(post("tools/call", poll, 8)))))
+        time.sleep(0.3)
+        http(post("notifications/cancelled", {"requestId": 99}))  # not ours
+        time.sleep(0.2)
+        early.append(waiting[0].done())
+        http(post("notifications/cancelled", {"requestId": 8}))
+        waiting[0].result(3)
+
+    def leave_sse():
+        stream = http(None)
+        path = next(l for l in stream if l.startswith(b"data:"))[5:].strip().decode()
+        http(post("tools/call", poll, 9), path)
+        time.sleep(0.3)
+        stream.fp.raw._sock.close() if hasattr(stream.fp, "raw") else None
+        stream.close()
+        time.sleep(0.2)
+
+    waiting, early = [], []
+    with ThreadPoolExecutor(2) as pool:
+        got = {f.__name__: event_after(f) for f in (close, cancel, leave_sse)}
+        # A client that stays gets its event at once, also after several checks of the connection.
+        s.tool("remove_breakpoint", address=hex(s.sym("atol") & ~1))
+        s.tool("add_breakpoint", address=hex(s.sym("atol")))
+        stays = pool.submit(lambda: json.load(http(post("tools/call", poll, 10))))
+        time.sleep(2.5)
+        start = time.time()
+        s.atol()
+        got["stays"] = "breakpoint_hit" in str(stays.result(5)) and time.time() - start < 2
+    return all(got.values()) and early == [False], f"event kept: {got}"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("jar"); ap.add_argument("lib")
@@ -934,7 +1034,7 @@ def main():
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
              wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
-             protocol, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file]
+             protocol, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 
@@ -942,7 +1042,7 @@ def main():
     jobs = [(c.__name__, c, a.lib) for c in cases]
     jobs += [("bad_config", bad_config, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
-    jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, jni_natives, trace_file)]
+    jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth)]
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]
 
     if a.only:

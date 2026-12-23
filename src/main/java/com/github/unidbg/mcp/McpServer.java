@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -361,11 +362,11 @@ public class McpServer {
         }
         Operation paused = "breakpoint_hit".equals(event.getString("event")) ? activeOperation : null;
         if (paused == null) {
-            eventQueue.add(event);
+            addEvent(event);
             return;
         }
         synchronized (paused) {
-            eventQueue.add(event); // before the reply, or a client that polls at once would miss it
+            addEvent(event); // before the reply, or a client that polls at once would miss it
             stopCount++;
             debugIdle = true;
             paused.detach(McpTools.textResult("PAUSED at " + event.getString("pc") +
@@ -377,18 +378,101 @@ public class McpServer {
         return eventQueue.size();
     }
 
+    /**
+     * LOCAL UB-27: the client behind a request. One that gave up on poll_events must not take events any more: they
+     * would be lost. It either says so (notifications/cancelled) or just closes the connection.
+     */
+    private abstract static class Caller {
+        final McpSession session;
+        String requestId;
+        volatile boolean cancelled;
+
+        Caller(McpSession session) {
+            this.session = session;
+        }
+
+        /** Sends something without meaning. */
+        abstract void probe() throws IOException;
+
+        final boolean hasLeft() {
+            if (cancelled) {
+                return true;
+            }
+            try {
+                probe(); // to a closed connection, the first write still succeeds
+                Thread.sleep(5);
+                probe();
+            } catch (IOException e) {
+                return true;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return true;
+            }
+            return cancelled;
+        }
+    }
+
+    private static final long CALLER_CHECK_MS = 1000;
+    private final ThreadLocal<Caller> currentCaller = new ThreadLocal<>();
+    private final Set<Caller> pollingCallers = ConcurrentHashMap.newKeySet();
+
     public List<JSONObject> pollEvents(long timeoutMs, int maxEvents) {
         List<JSONObject> events = new ArrayList<>();
+        if (eventQueue.drainTo(events, maxEvents) > 0) {
+            return events;
+        }
+        Caller caller = currentCaller.get();
+        if (caller != null) {
+            pollingCallers.add(caller);
+        }
+        long start = System.nanoTime();
         try {
-            JSONObject first = eventQueue.poll(Math.max(0, timeoutMs), TimeUnit.MILLISECONDS);
-            if (first != null) {
-                events.add(first);
-                eventQueue.drainTo(events, maxEvents - 1);
+            while (events.isEmpty()) {
+                synchronized (eventQueue) {
+                    long left = timeoutMs - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                    if (eventQueue.isEmpty()) {
+                        if (left <= 0) {
+                            break;
+                        }
+                        eventQueue.wait(Math.min(left, CALLER_CHECK_MS));
+                    }
+                }
+                if (caller != null && caller.hasLeft()) {
+                    break;
+                }
+                eventQueue.drainTo(events, maxEvents);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } finally {
+            if (caller != null) {
+                pollingCallers.remove(caller);
+            }
         }
         return events;
+    }
+
+    private void addEvent(JSONObject event) {
+        synchronized (eventQueue) {
+            eventQueue.add(event);
+            eventQueue.notifyAll();
+        }
+    }
+
+    /** A request id is unique for one client only. If this ends another client's poll, that client just polls again. */
+    private void cancelPoll(Object params, McpSession session) {
+        Object id = params instanceof JSONObject ? ((JSONObject) params).get("requestId") : null;
+        if (id == null) {
+            return;
+        }
+        for (Caller caller : pollingCallers) {
+            if (caller.session == session && id.toString().equals(caller.requestId)) {
+                caller.cancelled = true;
+            }
+        }
+        synchronized (eventQueue) {
+            eventQueue.notifyAll();
+        }
     }
 
     public void broadcastNotification(String event, JSONObject data) {
@@ -468,17 +552,35 @@ public class McpServer {
 
         if (rpcMethod != null && rpcMethod.startsWith("notifications/")) {
             log.debug("[MCP] notification: {}", rpcMethod);
+            if ("notifications/cancelled".equals(rpcMethod)) {
+                cancelPoll(request.get("params"), null);
+            }
             exchange.sendResponseHeaders(202, -1);
             exchange.close();
             return;
         }
 
-        JSONObject response = buildJsonRpcResponse(id, rpcMethod, request.get("params"), null);
+        boolean[] started = new boolean[1];
+        Caller caller = new Caller(null) {
+            @Override
+            void probe() throws IOException {
+                if (!started[0]) {
+                    started[0] = true;
+                    exchange.getResponseHeaders().set("Content-Type", "application/json");
+                    exchange.sendResponseHeaders(200, 0);
+                }
+                exchange.getResponseBody().write(' '); // allowed before the JSON object
+                exchange.getResponseBody().flush();
+            }
+        };
+        JSONObject response = buildJsonRpcResponse(id, rpcMethod, request.get("params"), caller);
 
         byte[] responseBytes = response.toJSONString().getBytes(StandardCharsets.UTF_8);
         log.debug("[MCP] /sse POST response ({}): {} bytes", rpcMethod, responseBytes.length);
-        exchange.getResponseHeaders().set("Content-Type", "application/json");
-        exchange.sendResponseHeaders(200, responseBytes.length);
+        if (!started[0]) {
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, responseBytes.length);
+        }
         exchange.getResponseBody().write(responseBytes);
         exchange.close();
     }
@@ -530,11 +632,22 @@ public class McpServer {
         String method = request.getString("method");
         Object id = request.get("id");
 
-        if ("notifications/initialized".equals(method) || (method != null && method.startsWith("notifications/"))) {
+        if ("notifications/cancelled".equals(method)) {
+            cancelPoll(request.get("params"), session);
+        }
+        if (method != null && method.startsWith("notifications/")) {
             return;
         }
 
-        JSONObject response = buildJsonRpcResponse(id, method, request.get("params"), session);
+        JSONObject response = buildJsonRpcResponse(id, method, request.get("params"), new Caller(session) {
+            @Override
+            void probe() throws IOException {
+                session.sendKeepAlive();
+                if (session.isClosed()) {
+                    throw new IOException("session closed");
+                }
+            }
+        });
 
         session.sendJsonRpcResponse(response);
     }
@@ -560,18 +673,22 @@ public class McpServer {
         return value == null ? new JSONObject() : (JSONObject) value;
     }
 
-    private JSONObject buildJsonRpcResponse(Object id, String method, Object params, McpSession session) {
+    private JSONObject buildJsonRpcResponse(Object id, String method, Object params, Caller caller) {
+        caller.requestId = String.valueOf(id);
+        currentCaller.set(caller);
         JSONObject response = new JSONObject();
         response.put("jsonrpc", "2.0");
         response.put("id", id);
         try {
-            JSONObject result = dispatch(method, asObject("params", params), session);
+            JSONObject result = dispatch(method, asObject("params", params), caller.session);
             response.put("result", result);
         } catch (Exception e) {
             JSONObject error = new JSONObject();
             error.put("code", e instanceof RpcException ? ((RpcException) e).code : INTERNAL_ERROR);
             error.put("message", e.getMessage());
             response.put("error", error);
+        } finally {
+            currentCaller.remove();
         }
         return response;
     }

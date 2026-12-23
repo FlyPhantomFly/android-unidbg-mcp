@@ -5,7 +5,7 @@ description: Drive the unidbg MCP server to run Android ARM and ARM64 native cod
 
 # Emulating with the unidbg MCP server
 
-Behaviour below is that of v1.4.0 (2026-12-22). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.4.1 (2026-12-22). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
@@ -38,6 +38,8 @@ Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUS
 | Dynarmic: the server is gone after a call | Native code used a bad pointer, or (v1.3.1 and older) the address was not code. Call only addresses inside a module's code, and prefer Unicorn2 while exploring: there the same mistake is just an error. |
 | A stop where you set no breakpoint | v1.3.2 and older: `step_over` or `step_out` was interrupted by a breakpoint, and its own stop was still waiting. Continue. |
 | "No call is in progress", yet something is paused | v1.3.2 and older: `allocate_memory` or `free_memory` hit a breakpoint inside `malloc` or `free`. Use `continue_execution`. |
+| A breakpoint stopped only once | v1.4.0 and older: a temporary breakpoint at the same address replaced it. Set it again. |
+| An event or `call_completed` never arrives | v1.4.0 and older: an earlier `poll_events` that the client gave up on took it. Check the state with `check_connection`; the result itself is lost. |
 | A thread the library started has done nothing yet | Threads run only while a call waits, e.g. in `pthread_join`. `get_threads` lists them. |
 
 ## Arguments

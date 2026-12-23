@@ -217,7 +217,8 @@ refused with a list of those it takes.
 | `remove_breakpoint` | `address` | |
 | `list_breakpoints` | | |
 
-A temporary breakpoint disappears after its first hit.
+A temporary breakpoint disappears after its first hit. It never replaces a
+permanent one at the same address.
 
 ### Tracing
 
@@ -260,7 +261,7 @@ from your disassembler.
 | `read_string` | `address`, *`max_length`* (256) | C string |
 | `read_std_string` | `address` | C++ `std::string` (libc++) |
 | `read_typed` | `address`, `type`, *`count`* (1) | `int8` to `int64`, `uint8` to `uint64`, `float`, `double` or `pointer` |
-| `read_pointer` | `address`, *`depth`* (1), *`offset`* (0) | Follow a chain of pointers |
+| `read_pointer` | `address`, *`depth`* (1), *`offset`* (0) | Follow a chain of pointers, up to 256 deep |
 | `search_memory` | `pattern`, *`type`*, *`module_name`*, *`start`*, *`end`*, *`scope`*, *`permission`*, *`max_results`* (50) | Find bytes (`??` matches any byte), or text with `type: "string"`. `scope` is `stack` or `heap` |
 | `list_memory_map` | | Mapped regions and their permissions |
 | `allocate_memory` | `size` or `data`, *`runtime`* | Uses `malloc` when idle and `mmap` when paused |

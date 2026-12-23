@@ -2,7 +2,9 @@ package com.github.unidbg.mcp;
 
 import capstone.api.Instruction;
 import capstone.api.RegsAccess;
+import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.JSONArray;
+import com.alibaba.fastjson.JSONException;
 import com.alibaba.fastjson.JSONObject;
 import com.github.unidbg.Emulator;
 import com.github.unidbg.Family;
@@ -234,7 +236,7 @@ public class McpTools {
                 param("address", "string", "Hex address of std::string object")));
         tools.add(toolSchema("read_pointer", "Read pointer(s) at address, optionally follow chain (isa, vtable, etc).",
                 param("address", "string", "Hex address"),
-                param("depth", "integer", "Optional. Chain depth. Default 1."),
+                param("depth", "integer", "Optional. Chain depth, up to 256. Default 1."),
                 param("offset", "integer", "Optional. Byte offset at each dereference. Default 0.")));
         tools.add(toolSchema("read_typed", "Read memory as typed values: int8/16/32/64, uint8/16/32/64, float, double, pointer.",
                 param("address", "string", "Hex address"),
@@ -304,6 +306,8 @@ public class McpTools {
             JSONObject schema = ((JSONObject) tool).getJSONObject("inputSchema");
             JSONObject error = checkNames(name, schema.getJSONObject("properties"), args);
             if (error != null) return error;
+            error = checkLists(schema.getJSONObject("properties"), args);
+            if (error != null) return error;
             error = checkNumbers(schema.getJSONObject("properties"), args);
             if (error != null) return error;
             JSONArray required = schema.getJSONArray("required");
@@ -326,6 +330,27 @@ public class McpTools {
             if (!alias && (properties == null || !properties.containsKey(key))) {
                 return errorResult("Unknown parameter '" + key + "'. " + tool + (properties == null || properties.isEmpty() ?
                         " takes no parameters." : " takes: " + String.join(", ", properties.keySet()) + "."));
+            }
+        }
+        return null;
+    }
+
+    /** LOCAL UB-28: a list must be one, or its JSON text, which some clients send. Its items must be strings. */
+    private static JSONObject checkLists(JSONObject properties, JSONObject args) {
+        for (Map.Entry<String, Object> arg : args.entrySet()) {
+            JSONObject property = properties == null ? null : properties.getJSONObject(arg.getKey());
+            if (arg.getValue() == null || property == null || !"array".equals(property.getString("type"))) {
+                continue;
+            }
+            if (arg.getValue() instanceof String) {
+                try {
+                    arg.setValue(JSON.parse((String) arg.getValue()));
+                } catch (JSONException ignored) { // refused below
+                }
+            }
+            if (!(arg.getValue() instanceof JSONArray) ||
+                    !((JSONArray) arg.getValue()).stream().allMatch(item -> item instanceof String || item instanceof Number)) { // checkNumbers explains numbers
+                return errorResult("'" + arg.getKey() + "' must be a list of strings, such as [\"0x10\", \"s:text\", \"null\"].");
             }
         }
         return null;
@@ -1235,12 +1260,24 @@ public class McpTools {
         }
     }
 
+    /** LOCAL UB-25: a temporary breakpoint took the place of a permanent one, and both were gone after the first hit. */
+    private JSONObject keepPermanent(long address, boolean temporary) {
+        long code = codeAddress(address);
+        BreakPoint existing = emulator.attach().getBreakPoints().get(code);
+        if (!temporary || existing == null || existing.isTemporary() || stepBreakPoints.get(code) == existing) {
+            return null;
+        }
+        return textResult("A permanent breakpoint is already set at 0x" + Long.toHexString(code) + ". It stays, and stops there too.");
+    }
+
     private JSONObject addBreakpoint(JSONObject args) {
         long address = parseAddress(args.getString("address"));
         JSONObject unmapped = checkMapped(address);
         if (unmapped != null) return unmapped;
         boolean temporary = args.containsKey("temporary") && args.getBooleanValue("temporary");
         try {
+            JSONObject kept = keepPermanent(address, temporary);
+            if (kept != null) return kept;
             replaceBreakPoint(address);
             BreakPoint bp = emulator.attach().addBreakPoint(address, this::skipRepeatedHit);
             breakPointAdded(address);
@@ -1266,6 +1303,8 @@ public class McpTools {
             Debugger debugger = emulator.attach();
             Symbol existing = module.findSymbolByName(symbolName, false);
             if (existing != null) {
+                JSONObject kept = keepPermanent(existing.getAddress(), temporary);
+                if (kept != null) return kept;
                 replaceBreakPoint(existing.getAddress());
             }
             BreakPoint bp = debugger.addBreakPoint(module, symbolName, this::skipRepeatedHit);
@@ -1302,6 +1341,8 @@ public class McpTools {
             }
             JSONObject unmapped = checkMapped(module.base + offset);
             if (unmapped != null) return unmapped;
+            JSONObject kept = keepPermanent(module.base + offset, temporary);
+            if (kept != null) return kept;
             replaceBreakPoint(module.base + offset);
             BreakPoint bp = emulator.attach().addBreakPoint(module, offset, this::skipRepeatedHit);
             breakPointAdded(module.base + offset);
@@ -1484,10 +1525,10 @@ public class McpTools {
         long timeoutMs = args.containsKey("timeout_ms") ? args.getLongValue("timeout_ms") : 10000;
         int maxEvents = Math.max(1, args.containsKey("max_events") ? args.getIntValue("max_events") : 200);
         java.util.List<JSONObject> events = server.pollEvents(timeoutMs, maxEvents);
-        long dropped = server.takeDroppedEvents();
         if (events.isEmpty()) {
             return textResult("No events received within timeout.");
         }
+        long dropped = server.takeDroppedEvents();
         StringBuilder sb = new StringBuilder();
         sb.append(String.format("%d event(s):%n", events.size()));
         for (JSONObject event : events) {
@@ -1899,9 +1940,14 @@ public class McpTools {
         }
     }
 
+    private static final int MAX_POINTER_DEPTH = 256;
+
     private JSONObject readPointer(JSONObject args) {
         long address = parseAddress(args.getString("address"));
-        int depth = args.containsKey("depth") ? args.getIntValue("depth") : 1;
+        long depth = args.containsKey("depth") ? args.getLongValue("depth") : 1;
+        if (depth < 0 || depth > MAX_POINTER_DEPTH) { // LOCAL UB-26: a chain can be a loop
+            return errorResult("depth must be between 0 and " + MAX_POINTER_DEPTH);
+        }
         int offset = args.containsKey("offset") ? args.getIntValue("offset") : 0;
         boolean is64 = emulator.is64Bit();
         int ptrSize = is64 ? 8 : 4;
