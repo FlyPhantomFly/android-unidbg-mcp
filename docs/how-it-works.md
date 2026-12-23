@@ -209,7 +209,7 @@ Which tools you can use depends on what the emulator is doing:
 | State | What it means | What you can do |
 |---|---|---|
 | Idle | No call is in progress | Everything except continuing and stepping |
-| Paused | A call is frozen partway through | Everything except starting another call |
+| Paused | A call is frozen partway through | Everything except starting another call, using snapshots, resetting or switching library |
 | Running | Native code is executing | `check_connection`, `poll_events`, `read_hook_log` and `stop_execution` |
 
 `check_connection` reports the state as two flags:
