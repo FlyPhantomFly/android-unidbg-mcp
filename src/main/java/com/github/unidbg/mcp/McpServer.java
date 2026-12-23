@@ -646,6 +646,7 @@ public class McpServer {
                 "Args array elements MUST be strings:\n" +
                 "- Hex integer: \"0x1234\" or \"1234\" (BOTH parsed as hex. \"128\"=0x128=296 decimal)\n" +
                 "- 64-bit integer (long long, jlong) on a 32-bit target: \"l:0x1234\"\n" +
+                "- Floating point: \"f:1.5\" (float), \"d:1.5\" (double). If the function returns one, set return_type\n" +
                 "- C string: \"s:hello world\" (auto-allocated)\n" +
                 "- Byte array: \"b:48656c6c6f\" (hex-encoded, auto-allocated)\n" +
                 "- Null: \"null\"\n" + mcpTools.getExtraArgHelp() + "\n" +
@@ -709,6 +710,11 @@ public class McpServer {
     /** LOCAL EXTENSION, see {@link McpTools#setCallExtension}. */
     public void setCallExtension(String help, Consumer<List<Long>> beforeCall, Function<String, Object> args, LongFunction<String> result) {
         mcpTools.setCallExtension(help, beforeCall, args, result);
+    }
+
+    /** LOCAL EXTENSION, see {@link McpTools#addHostTool}. */
+    public void addHostTool(String name, String description, Map<String, String> params, Function<JSONObject, String> body) {
+        mcpTools.addHostTool(name, description, params, body);
     }
 
     public void setDebugIdle(boolean idle) {

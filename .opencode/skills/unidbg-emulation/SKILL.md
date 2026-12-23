@@ -5,7 +5,7 @@ description: Drive the unidbg MCP server to run Android ARM and ARM64 native cod
 
 # Emulating with the unidbg MCP server
 
-Behaviour below is that of v1.3.4 (2026-12-22). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.4.0 (2026-12-22). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
@@ -43,12 +43,17 @@ Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUS
 ## Arguments
 
 Every element of `args` is a string, and bare numbers are **hex**: `"10"` is 16. JSON numbers are refused.
-Floating-point arguments and results are not supported: there is no format for them, and no tool reads the D, S or Q registers.
+`"f:1.5"` is a float and `"d:1.5"` a double. Add `return_type: "float"` or `"double"` if the function returns one: without it the result is a meaningless integer. `get_register` also reads S, D and Q registers.
 `"s:text"` is a C string, `"b:48656c"` is bytes, `"null"` is NULL.
 
 For an output buffer: `allocate_memory` → pass its address → `read_memory` → `free_memory`.
 JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass `JNIEnv*`, a class, a string and a byte array. Returned objects are described after the handle. A handle is valid only in the next call: pass it there again or it is freed.
 32-bit targets: an odd code address means Thumb, and a `jlong` / `long long` argument is `"l:0x..."`.
+
+## Finding and following code (v1.4.0 and newer)
+
+- A Java native method with no `Java_...` export: `list_jni_natives` gives its address, class and signature.
+- A long run: `trace_to_file` before the call, instead of `trace_code`, whose events are dropped after 10,000. The call's result names the file and the hottest code. Search the file with `grep` rather than reading it whole: a line is about 100 bytes. Unicorn2 only. Delete the file afterwards.
 
 ## Reporting
 

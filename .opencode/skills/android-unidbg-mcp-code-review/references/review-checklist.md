@@ -36,7 +36,7 @@ Work top to bottom; skip a section only by recording why. Each check names the f
 
 ## Docs
 
-- [ ] Tool count (42) and parameter tables match the implementation.
+- [ ] Tool count (44) and parameter tables match the implementation.
 - [ ] Falsifiable claims checked: pin sha, `libb794.so` base `0x12000000`/size `0x17c000`, backend matrix, Java version, install/smoke commands, `~/.m2` and JitPack behavior.
 - [ ] Deployment docs match the deployed unit and slot configs (paths, ports, WorkingDirectory, Java override).
 

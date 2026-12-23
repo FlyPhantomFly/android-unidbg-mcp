@@ -1,0 +1,43 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [11, 21]
+        backend: [unicorn2, dynarmic]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+      - name: Build
+        run: ./mvnw -B -ntp -DskipTests clean package
+      - name: Fetch unidbg's sample libraries
+        run: |
+          pin=$(sed -n 's:.*<unidbg.version>\(.*\)</unidbg.version>.*:\1:p' pom.xml)
+          for abi in arm64-v8a armeabi-v7a; do
+            curl -fsSL --retry 3 --create-dirs -o "libs/$abi/libjnidispatch.so" \
+              "https://raw.githubusercontent.com/zhkl0228/unidbg/$pin/unidbg-android/src/test/resources/example_binaries/$abi/libjnidispatch.so"
+          done
+      - name: Probe
+        run: >
+          python3 .opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py
+          target/unidbg-mcp.jar libs/arm64-v8a/libjnidispatch.so
+          --jna libs --backend ${{ matrix.backend }} --java "$JAVA_HOME/bin/java" --jobs 4

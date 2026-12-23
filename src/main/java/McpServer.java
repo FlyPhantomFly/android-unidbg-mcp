@@ -1,3 +1,4 @@
+import com.github.unidbg.Module;
 import com.github.unidbg.AndroidEmulator;
 import com.github.unidbg.arm.AbstractARMDebugger;
 import com.github.unidbg.arm.backend.BackendFactory;
@@ -14,8 +15,13 @@ import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
 import com.github.unidbg.linux.android.dvm.AbstractJni;
+import com.github.unidbg.linux.android.dvm.DvmClass;
 import com.github.unidbg.linux.android.dvm.DvmObject;
 import com.github.unidbg.linux.android.dvm.StringObject;
 import com.github.unidbg.linux.android.dvm.array.ByteArray;
@@ -104,6 +110,53 @@ public class McpServer {
         return "jobject " + object.getObjectType() + ": " + (content instanceof byte[] ? Hex.encodeHexString((byte[]) content) : content);
     }
 
+    private static final int MAX_LISTED_NATIVES = 500;
+
+    /** unidbg keeps what RegisterNatives bound, but offers no way to list it. */
+    private static String listJniNatives(AndroidEmulator emulator, VM vm, String filter) {
+        String wanted = filter == null ? "" : filter.replace('.', '/').toLowerCase(Locale.ROOT);
+        TreeMap<Long, List<String>> found = new TreeMap<>(Long::compareUnsigned);
+        int registered = 0, matching = 0;
+        try {
+            Field classMap = BaseVM.class.getDeclaredField("classMap");
+            Field nativesMap = DvmClass.class.getDeclaredField("nativesMap");
+            classMap.setAccessible(true);
+            nativesMap.setAccessible(true);
+            for (Object dvmClass : ((Map<?, ?>) classMap.get(vm)).values()) {
+                for (Map.Entry<?, ?> method : ((Map<?, ?>) nativesMap.get(dvmClass)).entrySet()) {
+                    registered++;
+                    String name = ((DvmClass) dvmClass).getClassName() + "." + method.getKey();
+                    if (name.replace('.', '/').toLowerCase(Locale.ROOT).contains(wanted)) {
+                        matching++;
+                        found.computeIfAbsent(((UnidbgPointer) method.getValue()).peer, key -> new ArrayList<>()).add(name);
+                    }
+                }
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+        if (matching == 0) {
+            return (registered == 0 ? "No native methods registered." : "None of the " + registered + " registered native methods matches.") +
+                    " Methods bound by name instead are exports: list_exports with filter Java_\n";
+        }
+        StringBuilder sb = new StringBuilder(matching + " registered native method(s):\n");
+        int listed = 0;
+        for (Map.Entry<Long, List<String>> entry : found.entrySet()) {
+            Module module = emulator.getMemory().findModuleByAddress(entry.getKey());
+            String location = module == null ? "" : "  " + module.name + "+0x" + Long.toHexString(entry.getKey() - module.base);
+            Collections.sort(entry.getValue());
+            for (String name : entry.getValue()) {
+                if (listed++ < MAX_LISTED_NATIVES) {
+                    sb.append("0x").append(Long.toHexString(entry.getKey())).append(location).append("  ").append(name).append('\n');
+                }
+            }
+        }
+        if (listed > MAX_LISTED_NATIVES) {
+            sb.append(listed - MAX_LISTED_NATIVES).append(" more. Use filter.\n");
+        }
+        return sb.toString();
+    }
+
     public static void main(String[] args) throws Exception {
         // --- Resolve configuration ---
         // Priority: CLI arg[0] > UNIDBG_LIB env var
@@ -154,6 +207,12 @@ public class McpServer {
                 "- JNIEnv*: \"env\". For Java_* and RegisterNatives functions: [\"env\", \"jclass:com/example/Foo\", ...]\n" +
                 "- jclass: \"jclass:com/example/Foo\", jstring: \"js:text\", jbyteArray: \"jb:48656c6c6f\"\n" + jniWarning,
                 numbers -> releaseLocalRefs(jvm, numbers), arg -> jniArgument(jvm, arg), value -> describeJniObject(jvm, value));
+
+        AndroidEmulator target = emulator;
+        server.addHostTool("list_jni_natives", "List the native methods the library bound with RegisterNatives: address, offset, Java class, method and signature. " +
+                        "Call one with call_function: [\"env\", \"jclass:the/Class\", ...].",
+                Map.of("filter", "Optional. Part of the class, method or signature, ignoring case"),
+                toolArgs -> listJniNatives(target, jvm, toolArgs.getString("filter")));
 
         // unidbg's debugger only reports breakpoints to its own mcpServer field, which is normally
         // set by the console "mcp" command. That command silently moves to another port when the

@@ -16,6 +16,7 @@ import com.github.unidbg.debugger.BreakPoint;
 import com.github.unidbg.debugger.Debugger;
 import com.github.unidbg.memory.Memory;
 import com.github.unidbg.memory.MemoryBlock;
+import com.github.unidbg.memory.MemRegion;
 import com.github.unidbg.memory.MemoryMap;
 import com.github.unidbg.pointer.UnidbgPointer;
 import com.github.unidbg.thread.Task;
@@ -47,6 +48,7 @@ import java.io.OutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -60,6 +62,7 @@ import java.util.concurrent.Callable;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongFunction;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class McpTools {
@@ -71,6 +74,8 @@ public class McpTools {
     private TraceHook activeTraceCode;
     private TraceHook activeTraceRead;
     private TraceHook activeTraceWrite;
+    private TraceFile activeTraceFile;
+    private String traceFileSummary;
 
     private static class Allocation {
         final MemoryBlock block;
@@ -110,6 +115,27 @@ public class McpTools {
         describeResult = result;
     }
 
+    private static final class HostTool {
+        final JSONObject schema;
+        final Function<JSONObject, String> body;
+
+        HostTool(JSONObject schema, Function<JSONObject, String> body) {
+            this.schema = schema;
+            this.body = body;
+        }
+    }
+
+    private final Map<String, HostTool> hostTools = new LinkedHashMap<>();
+
+    /**
+     * LOCAL EXTENSION: a tool that needs more than the emulator. It runs on the debugger thread and returns its text.
+     * @param params names and descriptions of the text parameters. One that is not required says "Optional".
+     */
+    public void addHostTool(String name, String description, Map<String, String> params, Function<JSONObject, String> body) {
+        JSONObject[] schemas = params.entrySet().stream().map(p -> param(p.getKey(), "string", p.getValue())).toArray(JSONObject[]::new);
+        hostTools.put(name, new HostTool(toolSchema(name, description, schemas), body));
+    }
+
     String getExtraArgHelp() {
         return extraArgHelp;
     }
@@ -136,10 +162,10 @@ public class McpTools {
 
         tools.add(toolSchema("get_registers", "Read all general purpose registers"));
         tools.add(toolSchema("get_register", "Read a specific register by name",
-                param("name", "string", "Register name, e.g. X0, R0, SP, PC, LR")));
+                param("name", "string", "Register name, e.g. X0, R0, SP, PC, LR, or S0, D0, Q0 for floating point")));
         tools.add(toolSchema("set_register", "Write a value to a specific register",
                 param("name", "string", "Register name"),
-                param("value", "string", "Hex value to write")));
+                param("value", "string", "Hex value to write. Also f:1.5 for an S register and d:1.5 for a D register")));
 
         tools.add(toolSchema("disassemble", "Disassemble instructions at address. Branch targets auto-annotated with symbol names.",
                 param("address", "string", "Hex address. 32-bit: odd = Thumb"),
@@ -189,6 +215,13 @@ public class McpTools {
                 param("begin", "string", "Hex start address"),
                 param("end", "string", "Hex end address"),
                 param("break_on", "string", "Optional. Hex PC to pause on when reached.")));
+        tools.add(toolSchema("trace_to_file", "Record every executed instruction of the next call to a file, without the event limit of trace_code. " +
+                        "Give module_name, or begin and end. The call's result then names the file and lists the most executed code. Unicorn2 only.",
+                param("module_name", "string", "Optional. Record all code of this module"),
+                param("begin", "string", "Optional. Hex start address"),
+                param("end", "string", "Optional. Hex end address"),
+                param("format", "string", "Optional. 'text' (default): one line per instruction with registers and memory accesses. 'ktr': KernelTrace file for Cortex; 64-bit, whole module only"),
+                param("max_instructions", "integer", "Optional. Stop recording after this many, default 1000000")));
         tools.add(toolSchema("get_callstack", "Get call stack (backtrace) with PC, module, offset and nearest symbol."));
         tools.add(toolSchema("find_symbol", "Find symbol by name in module, or find nearest symbol to an address.",
                 param("module_name", "string", "Optional. Module name"),
@@ -211,12 +244,14 @@ public class McpTools {
                         "Traces set before this call remain active. Returns function result with auto pointer preview.",
                 param("address", "string", "Hex address of function"),
                 argsParam(),
+                param("return_type", "string", "Optional. 'float' or 'double' if the function returns one"),
                 param("preview_size", "integer", "Optional. Hex preview bytes at return pointer. Default 64. 0=disable.")));
 
         tools.add(toolSchema("call_symbol", "Call exported function by module+symbol name. Requires isRunning=false. Same arg format as call_function.",
                 param("module_name", "string", "Module name, e.g. 'libc.so'"),
                 param("symbol_name", "string", "Symbol name, e.g. 'malloc'"),
                 argsParam(),
+                param("return_type", "string", "Optional. 'float' or 'double' if the function returns one"),
                 param("preview_size", "integer", "Optional. Default 64. 0=disable.")));
 
         tools.add(toolSchema("list_modules", "List loaded modules with name, base and size.",
@@ -247,6 +282,8 @@ public class McpTools {
             tools.add(toolSchema("dump_gpb_protobuf", "Dump GPB protobuf message schema as .proto. iOS 64-bit only. Requires isRunning=false. Modifies registers/stack.",
                     param("class_name", "string", "GPBMessage subclass name, e.g. 'GPBStruct', 'MyApp_SearchRequest'")));
         }
+
+        hostTools.values().forEach(tool -> tools.add(tool.schema));
 
         for (CustomTool ct : customTools) {
             JSONObject schema = new JSONObject(true);
@@ -511,6 +548,9 @@ public class McpTools {
         if (emulator.attach().getBreakPoints().containsKey(pc)) {
             skipBreakpointOnce = pc;
         }
+        if (activeTraceFile != null) {
+            activeTraceFile.revisit(pc);
+        }
         return true;
     }
 
@@ -613,6 +653,7 @@ public class McpTools {
             case "trace_read": return traceRead(args);
             case "trace_write": return traceWrite(args);
             case "trace_code": return traceCode(args);
+            case "trace_to_file": return traceToFile(args);
             case "get_callstack": return getCallstack();
             case "find_symbol": return findSymbol(args);
             case "read_string": return readString(args);
@@ -633,6 +674,10 @@ public class McpTools {
             case "dump_objc_class": return dumpObjcClass(args);
             case "dump_gpb_protobuf": return dumpGpbProtobuf(args);
             default:
+                HostTool hostTool = hostTools.get(name);
+                if (hostTool != null) {
+                    return textResult(hostTool.body.apply(args));
+                }
                 for (CustomTool ct : customTools) {
                     if (ct.name.equals(name)) {
                         return executeCustomTool(ct, args);
@@ -1025,6 +1070,10 @@ public class McpTools {
         }
         String name = raw.toUpperCase();
         try {
+            Matcher vector = VECTOR_REGISTER.matcher(name);
+            if (vector.matches()) {
+                return textResult(describeVector(name, readVector(name.charAt(0), Integer.parseInt(vector.group(2)))));
+            }
             int regId = resolveRegister(name);
             Backend backend = emulator.getBackend();
             if (emulator.is64Bit()) {
@@ -1048,6 +1097,16 @@ public class McpTools {
             return errorResult("Missing required parameter 'name'. Specify a register name, e.g. X0, SP, PC.");
         }
         String name = raw.toUpperCase();
+        Matcher vector = VECTOR_REGISTER.matcher(name);
+        if (vector.matches()) {
+            try {
+                BigInteger bits = parseVectorValue(name.charAt(0), args.getString("value").trim());
+                writeVector(name.charAt(0), Integer.parseInt(vector.group(2)), bits);
+                return textResult(describeVector(name, bits).replaceFirst(" = ", " set to "));
+            } catch (Exception e) {
+                return errorResult("Failed to set register " + name + ": " + exMsg(e));
+            }
+        }
         long value = parseAddress(args.getString("value"));
         if (emulator.is32Bit() && value >>> 32 != 0) {
             return errorResult("The value does not fit a 32-bit register.");
@@ -1579,6 +1638,67 @@ public class McpTools {
         return sb.length() > 0 ? sb.toString() : null;
     }
 
+    private static final long MAX_TRACE_INSTRUCTIONS = 100_000_000;
+
+    private JSONObject traceToFile(JSONObject args) {
+        if (isDynarmic()) {
+            return errorResult("Dynarmic cannot trace. Use the Unicorn2 backend.");
+        }
+        String moduleName = args.getString("module_name");
+        String format = args.containsKey("format") ? args.getString("format") : "text";
+        long limit = args.containsKey("max_instructions") ? args.getLongValue("max_instructions") : 1_000_000;
+        boolean ktr = "ktr".equals(format);
+        if (!ktr && !"text".equals(format)) {
+            return errorResult("format must be 'text' or 'ktr'.");
+        }
+        if (limit < 1 || limit > MAX_TRACE_INSTRUCTIONS) {
+            return errorResult("max_instructions must be between 1 and " + MAX_TRACE_INSTRUCTIONS);
+        }
+        if ((moduleName == null) == (args.getString("begin") == null) || (args.getString("begin") == null) != (args.getString("end") == null)) {
+            return errorResult("Give either module_name, or begin and end.");
+        }
+        if (ktr && (moduleName == null || emulator.is32Bit())) {
+            return errorResult("ktr needs module_name and a 64-bit target.");
+        }
+        long begin, end;
+        Module module = null;
+        if (moduleName == null) {
+            begin = parseAddress(args.getString("begin"));
+            end = parseAddress(args.getString("end"));
+            if (Long.compareUnsigned(begin, end) > 0) {
+                return errorResult("begin must not be above end.");
+            }
+        } else {
+            module = emulator.getMemory().findModule(moduleName);
+            if (module == null) {
+                return errorResult("Module not found: " + moduleName);
+            }
+            begin = Long.MAX_VALUE;
+            end = 0;
+            for (MemRegion region : module.getRegions()) {
+                if ((region.perms & UnicornConst.UC_PROT_EXEC) != 0) {
+                    begin = Math.min(begin, region.begin);
+                    end = Math.max(end, region.end - 1);
+                }
+            }
+            if (begin > end) {
+                return errorResult(moduleName + " has no executable code.");
+            }
+        }
+        if (activeTraceFile != null) {
+            activeTraceFile.discard();
+            activeTraceFile = null;
+        }
+        try {
+            activeTraceFile = new TraceFile(emulator, begin, end, ktr ? module : null, limit);
+            leaveBlock();
+            return textResult("Recording 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end) + " to " + activeTraceFile.getFile() +
+                    ". The file is complete when the call has ended.");
+        } catch (Exception e) {
+            return errorResult("Failed to start the trace: " + exMsg(e));
+        }
+    }
+
     private JSONObject traceCode(JSONObject args) {
         long begin = parseAddress(args.getString("begin"));
         long end = parseAddress(args.getString("end"));
@@ -1945,6 +2065,20 @@ public class McpTools {
     }
 
     private JSONObject doCallFunction(long address, JSONObject args) {
+        JSONObject result = runFunction(address, args);
+        if (traceFileSummary != null) {
+            JSONObject text = result.getJSONArray("content").getJSONObject(0);
+            text.put("text", text.getString("text").trim() + '\n' + traceFileSummary);
+            traceFileSummary = null;
+        }
+        return result;
+    }
+
+    private JSONObject runFunction(long address, JSONObject args) {
+        String returnType = args.getString("return_type");
+        if (returnType != null && !"float".equals(returnType) && !"double".equals(returnType)) {
+            return errorResult("return_type must be 'float' or 'double'. Leave it out for anything else.");
+        }
         JSONArray argsArray = args.getJSONArray("args");
         beforeCall.accept(numbers(argsArray));
         Object[] funcArgs;
@@ -1959,6 +2093,9 @@ public class McpTools {
                 } catch (Exception e) {
                     return errorResult("Invalid argument[" + i + "] '" + argStr + "': " + exMsg(e));
                 }
+            }
+            if (emulator.is64Bit() && Arrays.stream(funcArgs).filter(arg -> arg instanceof Float || arg instanceof Double).count() > 8) {
+                return errorResult("At most 8 floating-point arguments: unidbg cannot pass more on the stack.");
             }
         }
 
@@ -1978,6 +2115,9 @@ public class McpTools {
             if (result instanceof Integer) { // LOCAL UB-16: registers are read as Long; the int -1 means that emulation failed
                 return errorResult("Call FAILED: the emulated code raised an exception at 0x" + Long.toHexString(readPc()) +
                         ", for example a bad memory access or an unimplemented JNI function. The server log has the details.");
+            }
+            if (returnType != null) {
+                return textResult(floatResult(result.longValue(), "double".equals(returnType)) + '\n');
             }
             long retVal = emulator.is64Bit() ? result.longValue() : result.longValue() & 0xffffffffL; // else R1:R0
             sb.append("ret=0x").append(Long.toHexString(retVal));
@@ -2082,6 +2222,128 @@ public class McpTools {
             }
         }
         activeTraceCode = activeTraceRead = activeTraceWrite = null;
+        if (activeTraceFile != null) {
+            traceFileSummary = activeTraceFile.finish();
+            activeTraceFile = null;
+        }
+    }
+
+    /** 32-bit Android returns floating-point values in R0 and R1, 64-bit in D0. */
+    private String floatResult(long general, boolean isDouble) {
+        long bits = emulator.is64Bit() ? readVector('D', 0).longValue() : general;
+        String register = emulator.is64Bit() ? isDouble ? "d0" : "s0" : isDouble ? "r1:r0" : "r0";
+        return "ret=" + (isDouble ? Double.toString(Double.longBitsToDouble(bits)) : Float.toString(Float.intBitsToFloat((int) bits))) +
+                " (" + register + "=0x" + (isDouble ? Long.toHexString(bits) : Integer.toHexString((int) bits)) + ")";
+    }
+
+    private static double parseDouble(String text) {
+        switch (text.toLowerCase(Locale.ROOT)) {
+            case "nan": return Double.NaN;
+            case "inf": return Double.POSITIVE_INFINITY;
+            case "-inf": return Double.NEGATIVE_INFINITY;
+            default: return Double.parseDouble(text);
+        }
+    }
+
+    private static float parseFloat(String text) {
+        double value = parseDouble(text);
+        if (Float.isInfinite((float) value) && !Double.isInfinite(value)) {
+            throw new IllegalArgumentException("too large for a float");
+        }
+        return Double.isNaN(value) || Double.isInfinite(value) ? (float) value : Float.parseFloat(text);
+    }
+
+    /** S, D, Q (and V) registers: S and D are the low part of Q on 64-bit; on 32-bit, Q holds two D and D holds two S. */
+    private static final Pattern VECTOR_REGISTER = Pattern.compile("([SDQV])(\\d{1,2})");
+
+    private BigInteger readVector(char type, int number) {
+        int registers = emulator.is64Bit() || type == 'S' || type == 'D' ? 32 : 16;
+        if (number >= registers || type == 'V' && emulator.is32Bit()) {
+            throw new IllegalArgumentException("no such register");
+        }
+        if (emulator.is64Bit()) {
+            BigInteger value = littleEndian(emulator.getBackend().reg_read_vector(Arm64Const.UC_ARM64_REG_Q0 + number), 16);
+            return type == 'S' ? lowBits(value, 32) : type == 'D' ? lowBits(value, 64) : value;
+        }
+        switch (type) {
+            case 'S': return lowBits(readD(number / 2).shiftRight(number % 2 * 32), 32);
+            case 'D': return readD(number);
+            default: return readD(number * 2 + 1).shiftLeft(64).or(readD(number * 2));
+        }
+    }
+
+    private BigInteger readD(int number) {
+        if (isDynarmic()) {
+            throw new UnsupportedOperationException("Dynarmic gives no access to the floating-point registers of a 32-bit target");
+        }
+        if (number > 15) {
+            throw new UnsupportedOperationException("unidbg gives no access to D16 to D31 of a 32-bit target");
+        }
+        return littleEndian(emulator.getBackend().reg_read_vector(ArmConst.UC_ARM_REG_D0 + number), 8);
+    }
+
+    private static BigInteger lowBits(BigInteger value, int bits) {
+        return value.and(BigInteger.ONE.shiftLeft(bits).subtract(BigInteger.ONE));
+    }
+
+    private static BigInteger littleEndian(byte[] data, int size) {
+        byte[] bigEndian = new byte[size];
+        for (int i = 0; i < size; i++) {
+            bigEndian[i] = data[size - 1 - i];
+        }
+        return new BigInteger(1, bigEndian);
+    }
+
+    private String describeVector(String name, BigInteger value) {
+        String text = name + " = 0x" + value.toString(16);
+        switch (name.charAt(0)) {
+            case 'S': return text + " (" + Float.intBitsToFloat(value.intValue()) + ")";
+            case 'D': return text + " (" + Double.longBitsToDouble(value.longValue()) + ")";
+            default: return text;
+        }
+    }
+
+    private void writeVector(char type, int number, BigInteger value) {
+        readVector(type, number); // checks the name
+        int bits = type == 'S' ? 32 : type == 'D' ? 64 : 128;
+        if (value.signum() < 0 || value.bitLength() > bits) {
+            throw new IllegalArgumentException("the value does not fit " + bits + " bits");
+        }
+        if (emulator.is64Bit()) { // writing S or D clears the rest of Q, as the hardware does
+            writeVectorBytes(Arm64Const.UC_ARM64_REG_Q0 + number, value);
+        } else if (type == 'S') {
+            int shift = number % 2 * 32;
+            BigInteger other = readD(number / 2).andNot(BigInteger.valueOf(0xffffffffL).shiftLeft(shift));
+            writeVectorBytes(ArmConst.UC_ARM_REG_D0 + number / 2, other.or(value.shiftLeft(shift)));
+        } else if (type == 'D') {
+            writeVectorBytes(ArmConst.UC_ARM_REG_D0 + number, value);
+        } else {
+            writeVectorBytes(ArmConst.UC_ARM_REG_D0 + number * 2, lowBits(value, 64));
+            writeVectorBytes(ArmConst.UC_ARM_REG_D0 + number * 2 + 1, value.shiftRight(64));
+        }
+    }
+
+    private void writeVectorBytes(int register, BigInteger value) {
+        byte[] data = new byte[16];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = value.shiftRight(i * 8).byteValue();
+        }
+        emulator.getBackend().reg_write_vector(register, data);
+    }
+
+    /** Hex bits, or f:1.5 for an S and d:1.5 for a D register. */
+    private static BigInteger parseVectorValue(char type, String text) {
+        if (text.startsWith("f:") && type == 'S') {
+            return BigInteger.valueOf(Float.floatToRawIntBits(parseFloat(text.substring(2))) & 0xffffffffL);
+        }
+        if (text.startsWith("d:") && type == 'D') {
+            return lowBits(BigInteger.valueOf(Double.doubleToRawLongBits(parseDouble(text.substring(2)))), 64);
+        }
+        try {
+            return new BigInteger(text.startsWith("0x") || text.startsWith("0X") ? text.substring(2) : text, 16);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("the value must be hex, f:NUMBER for an S register or d:NUMBER for a D register");
+        }
     }
 
     private Object parseCallArg(String argStr) throws DecoderException {
@@ -2094,6 +2356,12 @@ public class McpTools {
         Object extra = extraArgs.apply(argStr);
         if (extra != null) {
             return registerSized(extra);
+        }
+        if (argStr.startsWith("f:")) {
+            return parseFloat(argStr.substring(2));
+        }
+        if (argStr.startsWith("d:")) {
+            return parseDouble(argStr.substring(2));
         }
         if (argStr.startsWith("s:")) {
             return argStr.substring(2);

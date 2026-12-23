@@ -30,7 +30,8 @@ While a call is paused at a breakpoint, queued work runs nested inside that call
 5. Refuse with `errorResult` what a backend cannot do. Dynarmic has no tracing and no single steps.
 6. Anything set for one call (hooks, step breakpoints, traces) is removed in the `finally` of `doCallFunction`.
 7. Write to code only through `writeCode`; it drops translated code and lifts Dynarmic's breakpoints.
-8. Update together: the README catalog and tool count, `catalog` in the probe, `buildInstructions` in `McpServer.java`, and the `unidbg-emulation` skill if its use changes.
+8. A tool that needs classes from unidbg-android (the VM) belongs in the runner, through `server.addHostTool`: the `mcp` package must also compile inside unidbg-api, for overlay mode.
+9. Update together: the README catalog and tool count, `catalog` in the probe, `buildInstructions` in `McpServer.java`, and the `unidbg-emulation` skill if its use changes.
 
 A fix in `com/github/unidbg/mcp` for something upstream also has gets a `LOCAL UB-nn` comment and an entry in `docs/UPSTREAM-BUGS.md` (local-only). An addition gets `LOCAL EXTENSION`.
 
@@ -46,6 +47,8 @@ python3 $P target/unidbg-mcp.jar $L --jobs 4 --backend dynarmic
 ```
 
 A case gets its own server. Do not hard-code addresses, which depend on the target: use `s.sym(name)` and `s.libc()`. Case names go into the list in `main`. For timing bugs, repeat the case under load; one pass proves little.
+
+GitHub runs the same probe on every push to `main` and every PR (`.github/workflows/test.yml`): Java 11 and 21, both backends, with unidbg's sample libraries from the pinned commit. So a case must not need a private library.
 
 ## Release (only when the user asks)
 

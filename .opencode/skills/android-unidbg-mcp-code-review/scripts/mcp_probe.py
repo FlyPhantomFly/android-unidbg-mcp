@@ -7,7 +7,7 @@ Each case prints OK, DEFECT or SKIP. Exit status is the number of DEFECT/ERROR c
 Expects unidbg's bundled SDK 23 arm64 libc.so. Takes one to two minutes. Timeouts on a busy machine are not defects:
 check the load, then rerun those cases with --only and fewer --jobs.
 """
-import argparse, json, os, re, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import argparse, math, json, os, re, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -79,7 +79,7 @@ class Server:
 
 def catalog(s):
     n = len(s.rpc("tools/list")["result"]["tools"])
-    return n == 42, f"{n} tools (README says 42)"
+    return n == 44, f"{n} tools (README says 44)"
 
 
 def call(s):
@@ -801,6 +801,123 @@ def pipe_fill(s):
     return True, "900 queued calls"
 
 
+def ret(reply):
+    m = re.search(r"ret=(\S+)", reply or "")
+    return m and m[1]
+
+
+def floats(s):
+    """Floating-point arguments and results, checked against values computed here."""
+    m = lambda f, *a, **k: s.tool("call_symbol", module_name="libm.so", symbol_name=f, args=list(a), **k)
+    c = lambda f, *a, **k: s.tool("call_symbol", module_name="libc.so", symbol_name=f, args=list(a), **k)
+    bad = []
+    for want, reply in ((math.sqrt(2), m("sqrt", "d:2", return_type="double")), (2 ** 0.5, m("pow", "d:2", "d:0.5", return_type="double")),
+                        (0.23208767214421472, m("jn", "2", "d:1.5", return_type="double")), (10, m("fma", "d:2", "d:3", "d:4", return_type="double")),
+                        (1.4142135, m("sqrtf", "f:2", return_type="float")), (-0.1, c("strtof", "s:-0.1", "null", return_type="float"))):
+        if ret(reply) != repr(float(want)):
+            bad.append((want, reply))
+    if ret(m("sqrt", "d:-1", return_type="double")) != "NaN":
+        bad.append("NaN")
+    buf = re.search(r"0x\w+", s.tool("allocate_memory", size=64))[0]
+    c("snprintf", buf, "40", "s:%d %.3f %s %g", "7", "d:3.14159", "s:hi", "d:1e100") # integers and doubles mixed
+    text = s.tool("read_string", address=buf)
+    if "7 3.142 hi 1e+100" not in (text or ""):
+        bad.append(text)
+    refused = [m("sqrt", "d:abc"), m("sqrtf", "f:1e60"), m("sqrt", "d:2", return_type="int")]
+    if not all(x and "ret=" not in x for x in refused) or "0x2a" not in s.atol():
+        bad.append(refused)
+    return not bad, f"wrong: {bad}" if bad else "arguments and results right"
+
+
+def float_registers(s):
+    get = lambda n: s.tool("get_register", name=n)
+    put = lambda n, v: s.tool("set_register", name=n, value=v)
+    arm32 = "r1=" in s.atol()
+    if arm32 and s.dynarmic:
+        r = [get("D0"), put("D0", "d:1")]
+        return all(x and "Dynarmic" in x for x in r), f"refused: {r[0]!r}"
+    put("Q1", "0x3ff80000000000004004000000000000")
+    seen = [get("Q1"), get("D2" if arm32 else "D1"), put("S3", "f:1.5"), get("S3"), put("D5", "d:-2.5"), get("d5")]
+    want = ["3ff80000000000004004000000000000", "(2.5)", "0x3fc00000", "(1.5)", "0xc004000000000000", "(-2.5)"]
+    refused = [put("S1", "0x100000000"), put("D3", "f:1"), get("D32"), get("Q32")]
+    ok = all(w in (x or "") for w, x in zip(want, seen)) and all("Failed" in (x or "") for x in refused)
+    return ok, f"{seen}, refused {refused}"
+
+
+def jni_natives(s):
+    """Register a method the way a library does, then find it in the list."""
+    empty = s.tool("list_jni_natives", filter="com.example.Probe")
+    size = 4 if "r1=" in s.atol() else 8
+    word = lambda v: int(v, 16).to_bytes(size, "little").hex() if isinstance(v, str) else v.to_bytes(size, "little").hex()
+    alloc = lambda text: re.search(r"0x\w+", s.tool("allocate_memory", size=64, data=text.encode().hex() + "00"))[0]
+    env = ret(s.tool("call_symbol", module_name="libc.so", symbol_name="memcpy", args=["env", "null", "0"]))
+    pointer = lambda at: hex(int.from_bytes(bytes.fromhex("".join(s.tool("read_memory", address=at, size=size).split(": ")[1].split()[:size])), "little"))
+    register = pointer(hex(int(pointer(env), 16) + 215 * size))
+    target = s.sym("atol")
+    methods = alloc("")
+    s.tool("write_memory", address=methods, hex_bytes=word(alloc("probe")) + word(alloc("(IJ)V")) + word(target))
+    done = s.tool("call_function", address=register, args=["env", "jclass:com/example/Probe", methods, "1"])
+    r = s.tool("list_jni_natives", filter="COM.example.probe.")
+    ok = "ret=0x0" in done and hex(target) in r and "libc.so+0x" in r and "com/example/Probe.probe(IJ)V" in r and "ret=" not in empty and "Probe" not in empty
+    none = s.tool("list_jni_natives", filter="nothing like this")
+    return ok and "None of" in none, f"{r!r}, before: {empty!r}"
+
+
+def trace_file(s):
+    c = dict(module_name="libc.so")
+    start = lambda **k: s.tool("trace_to_file", **{**c, **k})
+    if s.dynarmic:
+        r = start()
+        return "Dynarmic" in (r or ""), f"refused: {r!r}"
+    path = lambda text: re.search(r"Trace: ([^ ]+)", text)[1]
+    def code(text): # addresses in the file
+        with open(path(text)) as f:
+            return re.findall(r"\] (0x\w+): \"", f.read())
+    start()
+    first = s.atol()
+    whole = code(first)
+    seen = {"counted": f"({len(whole)} instructions" in first and len(whole) > 50, "ends": "Trace:" not in s.atol(),
+            "private": os.stat(path(first)).st_mode & 0o77 == 0}
+    # A pause, a write and a new breakpoint make unidbg visit an instruction twice; the file must not show it.
+    start()
+    at = whole[7]
+    odd = hex(int(at, 16) | 1) if "r1=" in first else at
+    s.tool("add_breakpoint", address=odd, temporary=True)
+    s.atol()
+    s.tool("add_breakpoint", address=hex(s.sym("getpid"))) # never reached
+    s.tool("step_into", count=2)
+    s.tool("poll_events", timeout_ms=1500)
+    s.tool("continue_execution")
+    events = s.drain()
+    seen["pauses"] = code(events) == whole
+    start(max_instructions=20)
+    r = s.atol()
+    seen["limit"] = code(r) == whole[:20] and "INCOMPLETE" in r and "ret=0x2a" in r
+    start()
+    r = s.tool("call_symbol", symbol_name="strlen", args=["0"], **c)
+    seen["crash"] = "FAILED" in r and len(code(r)) > 0
+    start(begin="0x1000", end="0x2000", module_name=None)
+    seen["nothing"] = "nothing in the range" in s.atol()
+    if "r1=" in first:
+        seen["ktr refused"] = "64-bit" in start(format="ktr")
+    else:
+        start(format="ktr")
+        with open(path(s.atol()), "rb") as f:
+            seen["ktr"] = f.read(4) == b"KTRF"
+    seen["refused"] = all("Recording" not in r for r in (start(begin="1"), start(format="x"), start(max_instructions=0), start(module_name="nope")))
+    loop = s.sym("getpid")
+    s.tool("remove_breakpoint", address=hex(loop))
+    s.tool("patch", address=hex(loop), assembly="b #" + hex(loop & ~1))
+    start(max_instructions=1000)
+    with ThreadPoolExecutor(1) as pool:
+        f = pool.submit(s.tool, "call_function", 40, address=hex(loop))
+        time.sleep(3)
+        s.tool("stop_execution", 15)
+        r = f.result() or ""
+    seen["stop"] = "STOPPED" in r and "INCOMPLETE" in r and "0x2a" in s.atol()
+    return all(seen.values()), f"{len(whole)} instructions, wrong: {[k for k, v in seen.items() if not v]}"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("jar"); ap.add_argument("lib")
@@ -817,14 +934,15 @@ def main():
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
              wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
-             protocol, threads, jni_refs, sse_leak]
+             protocol, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 
-    jna = lambda abi: os.path.join(os.path.expanduser(a.jna), abi, "libjnidispatch.so")
+    jna = lambda abi: os.path.join(os.path.abspath(os.path.expanduser(a.jna)), abi, "libjnidispatch.so")
     jobs = [(c.__name__, c, a.lib) for c in cases]
     jobs += [("bad_config", bad_config, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
+    jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, jni_natives, trace_file)]
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]
 
     if a.only:

@@ -118,6 +118,7 @@ Command-line arguments win over environment variables.
 | 1st | `UNIDBG_LIB` | none | Library to load. The server starts without one, but then there is nothing to call, not even `libc.so` |
 | 2nd | `UNIDBG_PORT` | `9239` | |
 | | `UNIDBG_BACKEND` | `unicorn2` | `unicorn2` or `dynarmic`, see [Backends](#backends-and-limitations) |
+| | `UNIDBG_TRACE_DIR` | temporary directory | Where `trace_to_file` puts its files |
 
 The library cannot be changed while the server runs. Restart it with another
 path, or run several servers on different ports.
@@ -159,6 +160,7 @@ Arguments are a list of strings:
 | Format | Meaning |
 |---|---|
 | `"0x1234"` or `"1234"` | A number. Both are hexadecimal, so `"128"` is 296 |
+| `"f:1.5"`, `"d:1.5"` | `float` and `double`. Decimal, also `nan` and `inf` |
 | `"s:hello world"` | C string |
 | `"b:48656c6c6f"` | Bytes, in hex |
 | `"null"` | NULL |
@@ -173,9 +175,13 @@ A native Java method takes the environment and the class first:
 printed after their handle. They are freed when the next call starts, unless you
 pass the handle to that call.
 
+If the function returns a floating-point number, say so with `return_type`:
+`call_symbol { module_name: "libm.so", symbol_name: "sqrt", args: ["d:2"], return_type: "double" }`
+returns `ret=1.4142135623730951`.
+
 ## Tools
 
-There are 42. Addresses are hex strings, sizes and counts are integers, and
+There are 44. Addresses are hex strings, sizes and counts are integers, and
 parameters in *italics* are optional. A parameter the tool does not know is
 refused with a list of those it takes.
 
@@ -191,8 +197,8 @@ refused with a list of those it takes.
 
 | Tool | Parameters | |
 |---|---|---|
-| `call_function` | `address`, *`args`*, *`preview_size`* (64) | Call the function at an address. If the result points to text, the text is shown |
-| `call_symbol` | `module_name`, `symbol_name`, *`args`*, *`preview_size`* | Call an exported function by name |
+| `call_function` | `address`, *`args`*, *`return_type`*, *`preview_size`* (64) | Call the function at an address. If the result points to text, the text is shown |
+| `call_symbol` | `module_name`, `symbol_name`, *`args`*, *`return_type`*, *`preview_size`* | Call an exported function by name |
 | `stop_execution` | | End the current call |
 | `continue_execution` | | Run until the next breakpoint or the end of the call |
 | `step_into` | *`count`* (1) | Run that many instructions |
@@ -220,9 +226,17 @@ A temporary breakpoint disappears after its first hit.
 | `trace_code` | `begin`, `end`, *`break_on`* | Every instruction executed in the range, with register values |
 | `trace_read` | `begin`, `end`, *`break_on`* | Memory reads in the range |
 | `trace_write` | `begin`, `end`, *`break_on`* | Memory writes in the range |
+| `trace_to_file` | `module_name`, or `begin` and `end`; *`format`*, *`max_instructions`* (1000000) | Every instruction executed, written to a file |
 
 Start a trace before the call, then collect it with `poll_events`. It ends with
 the call. `break_on` pauses at that address.
+
+For anything longer than a few thousand instructions, use `trace_to_file`. The
+result of the call then ends with the path of the file, the number of
+instructions and the code that ran most. The format is `text`, or `ktr` for
+KernelTrace's viewer Cortex (64-bit, whole
+modules only). A text trace takes about 100 bytes per instruction. The server
+never deletes these files.
 
 ### Modules and symbols
 
@@ -231,6 +245,7 @@ the call. `break_on` pauses at that address.
 | `list_modules` | *`filter`* | Loaded libraries with address and size |
 | `get_module_info` | `module_name` | Address, size, number of exports, dependencies |
 | `list_exports` | `module_name`, *`filter`* | Exported symbols |
+| `list_jni_natives` | *`filter`* | Native methods the library bound with `RegisterNatives`: address, offset, class, method, signature |
 | `find_symbol` | `module_name` and `symbol_name`, or `address` | Address of a symbol, or the symbol nearest to an address |
 
 Only exported symbols can be found by name. For anything else, use the offset
@@ -257,8 +272,8 @@ from your disassembler.
 | Tool | Parameters | |
 |---|---|---|
 | `get_registers` | | All general-purpose registers |
-| `get_register` | `name` | |
-| `set_register` | `name`, `value` | |
+| `get_register` | `name` | Also `S0`, `D0`, `Q0` and so on |
+| `set_register` | `name`, `value` | Hex. For S and D registers also `f:1.5` and `d:1.5` |
 | `get_callstack` | | Backtrace |
 
 ### Assembly
@@ -290,7 +305,9 @@ Dynarmic has a few more catches:
 
 On either backend:
 
-- Floating-point arguments and results are not supported.
+- On 64-bit targets, a call takes at most 8 floating-point arguments.
+- On 32-bit targets, `D16` to `D31` cannot be read or set. On Dynarmic, no
+  floating-point register can; arguments and results work.
 - Threads started by the library take turns instead of running at the same time.
   A new thread only runs once a call waits for something, such as in
   `pthread_join`. Between calls, nothing runs. A thread that spins without ever
