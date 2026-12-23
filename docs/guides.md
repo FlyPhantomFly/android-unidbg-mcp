@@ -12,8 +12,11 @@ what should happen.
 - [Read what a function writes to a buffer](#read-what-a-function-writes-to-a-buffer)
 - [Change a value halfway through](#change-a-value-halfway-through)
 - [Replace a function's behaviour](#replace-a-functions-behaviour)
+- [Watch every call of a function](#watch-every-call-of-a-function)
 - [Find the code that touches some memory](#find-the-code-that-touches-some-memory)
 - [Record everything a function does](#record-everything-a-function-does)
+- [Try many inputs from the same state](#try-many-inputs-from-the-same-state)
+- [Switch to another library](#switch-to-another-library)
 - [Compare with a real device](#compare-with-a-real-device)
 
 ## Call a native Java method
@@ -136,13 +139,66 @@ call_symbol { module_name: "libc.so", symbol_name: "atoi", args: ["s:42"] }
   ret=0x7 (7)
 ```
 
-Reading the old bytes first lets you undo the patch without a restart:
+Reading the old bytes first lets you undo just this patch:
 
 ```
 write_memory { address: "0x120951f8", hex_bytes: "FD7BBFA9010080D2" }
 ```
 
+To undo several changes at once, use a
+[snapshot](#try-many-inputs-from-the-same-state).
+
 When you write down a result that depended on a patch, say so.
+
+## Watch every call of a function
+
+Who calls this function, with what, and what does it answer? Add a hook, make a call
+that uses the function, and read the log. Here we watch `strtol`, which takes a text,
+a pointer and a number:
+
+```
+add_hook { module_name: "libc.so", symbol_name: "strtol",
+           arg_types: ["str", "ptr", "int"], return_type: "int" }
+  Hook added at 0x12095ccc (strtol). Read what it logs with read_hook_log.
+
+call_symbol { module_name: "libc.so", symbol_name: "atoi", args: ["s:42"] }
+  ret=0x2a (42)
+  1 hooked call(s) logged: read_hook_log after=0
+
+read_hook_log
+  1 hook(s):
+  0x12095ccc strtol(str, ptr, int) -> int  1 call(s)
+  1 call(s) logged.
+  #1 strtol(0xe4fff700 "42", 0x0, 10) from libc.so+0x6520c = 42
+```
+
+For a function without a name, give `offset` in place of `symbol_name`. Add 1 to it
+for 32-bit Thumb code.
+
+Many functions put their result in a buffer. Use `out:` and a size to see what is in
+it when the function returns:
+
+```
+add_hook { module_name: "libc.so", symbol_name: "snprintf",
+           arg_types: ["out:8", "int64", "str"], return_type: "int" }
+
+allocate_memory { size: 32 }
+  0x12217000 (32 bytes, malloc)
+
+call_symbol { module_name: "libc.so", symbol_name: "snprintf",
+              args: ["0x12217000", "20", "s:%s-%d", "s:id", "2a"] }
+  ret=0x5 (5)
+  1 hooked call(s) logged: read_hook_log after=1
+
+read_hook_log { after: 1 }
+  [...]
+  #2 snprintf(0x12217000, 32, 0xe4fff700 "%s-%d") from outside = 5, arg0 -> [69642d3432000000]
+```
+
+`69642d3432` is "id-42" in hex. This is a quick way to collect the inputs and outputs
+of an encryption or hash function. "outside" means that you made the call yourself.
+
+Remove all hooks with `remove_hook`. The log stays readable.
 
 ## Find the code that touches some memory
 
@@ -200,6 +256,57 @@ after `=>` the values it changed:
 
 Real lines start with the time. These files grow fast, so search them with `grep`
 and delete them when you are done.
+
+## Try many inputs from the same state
+
+A call can change things that affect the next one. To compare inputs fairly, start
+each call from the same point. Set everything up, save once, and restore after each
+call:
+
+```
+allocate_memory { data: "61626300" }
+  0x12217000 (4 bytes, malloc) +data
+
+save_snapshot
+  Saved 3272 KiB in 13 mappings. restore_snapshot goes back to this point.
+
+call_symbol { module_name: "libc.so", symbol_name: "strcpy", args: ["0x12217000", "s:xyz"] }
+  ret=0x12217000 "xyz"
+
+restore_snapshot
+  Restored: 8 KiB of changed memory undone. Breakpoints were kept.
+
+read_string { address: "0x12217000" }
+  "abc" (3B)
+```
+
+The buffer holds "abc" again, ready for the next input. Read your results before you
+restore, because they are undone too.
+
+Java objects and open files are not part of a snapshot. If the function keeps state
+there, use `reset_emulator` between inputs. It is slower, and you have to set up your
+breakpoints and buffers again.
+
+## Switch to another library
+
+You don't have to restart the server to work on a different file. Give its full path
+on the computer where the server runs:
+
+```
+load_library { path: "/home/you/app/lib/arm64-v8a/libbar.so" }
+  loaded /home/you/app/lib/arm64-v8a/libbar.so at 0x12000000 (size 0x30000)
+  This is a new emulator: breakpoints, patches, allocations and Java objects are gone, and addresses may differ.
+  A restart of the server loads the library it was started with again.
+```
+
+Look up addresses again with `list_modules` before you use them. If the reply
+contains a `WARNING`, part of the library's own setup did not run.
+
+Everyone connected to this server is switched too. To keep both libraries open, run
+two servers on different ports.
+
+On Dynarmic, a library that crashes while loading takes the server down with it, so
+try an unfamiliar one on Unicorn2 first.
 
 ## Compare with a real device
 

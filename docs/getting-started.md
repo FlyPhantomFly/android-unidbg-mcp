@@ -24,7 +24,7 @@ You don't need a phone, an Android emulator or the Android SDK.
 
 ```bash
 mkdir unidbg-demo && cd unidbg-demo
-curl -fLO https://github.com/FlyPhantomFly/android-unidbg-mcp/releases/download/v1.4.2/unidbg-mcp-1.4.2.jar
+curl -fLO https://github.com/FlyPhantomFly/android-unidbg-mcp/releases/download/v1.7.0/unidbg-mcp-1.7.0.jar
 curl -fLO https://raw.githubusercontent.com/zhkl0228/unidbg/8e30928395/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so
 ```
 
@@ -39,7 +39,7 @@ as a test file.
 ## 3. Start it
 
 ```bash
-java -jar unidbg-mcp-1.4.2.jar libjnidispatch.so
+java -jar unidbg-mcp-1.7.0.jar libjnidispatch.so
 ```
 
 You will see a long error trace and a warning, followed by the lines that
@@ -69,7 +69,7 @@ curl -s http://127.0.0.1:9239/sse -H 'Content-Type: application/json' \
 The reply should contain this text:
 
 ```
-Android64 ARM64 | Unicorn2Backend (FULL) | unidbg-mcp 1.4.2
+Android64 ARM64 | Unicorn2Backend (FULL) | unidbg-mcp 1.7.0
 ```
 
 If there is no reply, see [Troubleshooting](troubleshooting.md).
@@ -172,8 +172,11 @@ versions don't work here. Stop the server with `Ctrl+C` and start it with the ne
 library:
 
 ```bash
-java -jar unidbg-mcp-1.4.2.jar app/lib/arm64-v8a/libfoo.so
+java -jar unidbg-mcp-1.7.0.jar app/lib/arm64-v8a/libfoo.so
 ```
+
+You can also leave the server running and ask the agent to load the file, giving its
+full path. See [Switch to another library](guides.md#switch-to-another-library).
 
 If the library needs others from the same app, keep them together in that folder.
 
@@ -184,5 +187,5 @@ Open anything you don't trust in a disposable virtual machine.
 
 - [How it works](how-it-works.md) explains pauses, events and offsets.
 - [Guides](guides.md) shows how to do common jobs.
-- [Tools](tools.md) describes all 44 tools.
+- [Tools](tools.md) describes all 51 tools.
 - [Running it as a service](unidbg-mcp-setup.md) keeps the server running for you.

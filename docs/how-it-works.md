@@ -5,7 +5,7 @@ piece of Android code running on your computer. You don't need it to get started
 but it helps when something pauses, times out or gives a result you didn't
 expect.
 
-It describes version 1.4.2. To install the server, see
+It describes version 1.7.0. To install the server, see
 [Getting started](getting-started.md). For a list of every tool, see
 [Tools](tools.md).
 
@@ -19,6 +19,8 @@ It describes version 1.4.2. To install the server, see
 - [Idle, paused and running](#idle-paused-and-running)
 - [Addresses and offsets](#addresses-and-offsets)
 - [Memory and patches](#memory-and-patches)
+- [Starting over](#starting-over)
+- [Hooks](#hooks)
 - [Tracing](#tracing)
 - [The two backends](#the-two-backends)
 - [What the emulator is not](#what-the-emulator-is-not)
@@ -48,7 +50,8 @@ libfoo.so, libc.so, ...
 
 One server holds one emulator with one target library. The emulator stays
 alive between requests, so a breakpoint or patch is still there when the agent
-asks its next question.
+asks its next question. The agent can also swap the library for another one, which
+starts a new emulator.
 
 ## A few terms
 
@@ -66,8 +69,8 @@ asks its next question.
 
 When you run `java -jar unidbg-mcp-<version>.jar /path/to/libfoo.so`, the server:
 
-1. Reads the start of the file to see whether it is a 32-bit or 64-bit library,
-   and creates a matching emulator.
+1. Checks that the file is a complete ARM library, sees whether it is 32-bit or
+   64-bit, and creates a matching emulator.
 2. Loads your library, along with the Android system libraries it needs, such as
    `libc.so`. These come with unidbg, in their Android 6.0 (API 23) versions.
 3. Runs `JNI_OnLoad` if the library has one. Android does the same when an app
@@ -100,7 +103,8 @@ Behind that one line:
    numbers, in decimal too.
 
 Most tools go through this queue. A few skip it, because they must work while
-the emulator is busy: `check_connection`, `poll_events` and `stop_execution`.
+the emulator is busy: `check_connection`, `poll_events`, `read_hook_log` and
+`stop_execution`.
 
 The other forms an argument can take are listed under
 [Arguments](tools.md#arguments). The one that catches most people out is
@@ -174,8 +178,9 @@ either keep polling or give up on it with `stop_execution`.
 If you do stop a call, know that it ends wherever it happens to be. It may have
 been holding a lock, a marker that says "wait, I'm using this". `malloc`, which
 hands out memory, uses locks. Nobody is left to release that lock, so later
-calls that need it fail with "waits for a lock that nothing can release" until
-you restart the server. When a call can finish by itself, let it.
+calls that need it fail with "waits for a lock that nothing can release". To get
+rid of it, use `reset_emulator`, or go back to a [snapshot](#starting-over) from
+before the call. When a call can finish by itself, let it.
 
 ## Events
 
@@ -205,7 +210,7 @@ Which tools you can use depends on what the emulator is doing:
 |---|---|---|
 | Idle | No call is in progress | Everything except continuing and stepping |
 | Paused | A call is frozen partway through | Everything except starting another call |
-| Running | Native code is executing | `check_connection`, `poll_events` and `stop_execution` |
+| Running | Native code is executing | `check_connection`, `poll_events`, `read_hook_log` and `stop_execution` |
 
 `check_connection` reports the state as two flags:
 
@@ -255,14 +260,52 @@ You can read and write the emulator's memory, and `patch` replaces instructions
 with new ones. Changes to code take effect the next time that code runs, even if
 it has run before.
 
-All of this happens in the emulator only. Your `.so` file is never modified, and
-restarting the server undoes everything.
+All of this happens in the emulator only. Your `.so` file is never modified.
 
 If a function needs a buffer to write to, create one with `allocate_memory`, pass
 its address as an argument, and read it afterwards. When the emulator is idle,
 the memory comes from Android's own `malloc`. During a pause it comes from `mmap`
 instead, because calling `malloc` would disturb the paused code. Blocks from
 `malloc` can only be freed while the emulator is idle.
+
+## Starting over
+
+Calls leave things behind. A library may count how often it was used, fill a cache
+or remember a key, so the same call can give a different result the second time.
+There are three ways to get back to a known state:
+
+- **A snapshot** is like a saved game. `save_snapshot` stores the emulator's memory
+  and registers, and `restore_snapshot` goes back to that point as often as you like,
+  in a fraction of a second. Your breakpoints and hooks stay.
+- **A reset** starts from the beginning. `reset_emulator` loads the library again into
+  a new emulator and runs `JNI_OnLoad` again. Breakpoints, hooks, patches and
+  memory are gone.
+- **Another library**: `load_library` does the same with a different file. If that
+  fails, you keep the emulator you had.
+
+A snapshot covers what is inside the emulated memory. unidbg keeps some things outside
+it: Java objects, open files and signal handlers. If the code you study depends on
+those, use a reset. [Tools](tools.md#snapshots-reset-and-switching-library) lists what
+each one undoes.
+
+Restarting the server also clears everything. You need that only if the server itself
+is stuck, which can happen on Dynarmic.
+
+## Hooks
+
+A breakpoint is awkward for a function that is called hundreds of times, because each
+call pauses. A hook writes a line to a log and lets the code go on:
+
+```
+#1 strtol(0xe4fff700 "42", 0x0, 10) from libc.so+0x6520c = 42
+```
+
+This says that `strtol` was called from offset `0x6520c` in `libc.so`, with the text
+"42", an empty pointer and the number 10, and returned 42. The server cannot know what
+kind of arguments a function takes, so you tell it when you add the hook.
+
+Use a hook to see how a function is used, a breakpoint to look around at one moment,
+and a trace to see what happens inside.
 
 ## Tracing
 
@@ -295,7 +338,7 @@ start the server, with the `UNIDBG_BACKEND` variable.
 
 | | Unicorn2 (default) | Dynarmic |
 |---|---|---|
-| Calls, memory, patches, breakpoints | Yes | Yes |
+| Calls, memory, patches, breakpoints, hooks | Yes | Yes |
 | `step_out` | Yes | Yes |
 | Other step tools | Yes | No |
 | Tracing | Yes | No |

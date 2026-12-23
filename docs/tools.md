@@ -1,6 +1,6 @@
 # Tools
 
-This is the reference for all 44 tools. Your agent already knows their names and
+This is the reference for all 51 tools. Your agent already knows their names and
 parameters, because the server tells it. Use this page to see what is possible,
 or to check what the agent is doing.
 
@@ -10,11 +10,13 @@ or to check what the agent is doing.
 - [Calling functions](#calling-functions)
 - [Continuing and stepping](#continuing-and-stepping)
 - [Breakpoints](#breakpoints)
+- [Hooks](#hooks)
 - [Tracing](#tracing)
 - [Modules and symbols](#modules-and-symbols)
 - [Memory](#memory)
 - [Registers and stack](#registers-and-stack)
 - [Assembly](#assembly)
+- [Snapshots, reset and switching library](#snapshots-reset-and-switching-library)
 
 ## Before you read the tables
 
@@ -124,6 +126,47 @@ These work only while a call is paused. They return at once, so use
 A temporary breakpoint disappears after its first hit. It never replaces a
 permanent one at the same address.
 
+## Hooks
+
+A hook logs every call of a function: its arguments, where it was called from and what
+it returned. Unlike a breakpoint, it doesn't pause.
+
+| Tool | Parameters | What it does |
+|---|---|---|
+| `add_hook` | `address`, or `module_name` with `symbol_name` or `offset`; *`arg_types`*, *`return_type`* (`ptr`) | Starts logging a function. The address must be its first instruction |
+| `read_hook_log` | *`after`* (0), *`limit`* (200) | Shows the hooks and the calls they logged. `after` skips calls up to that number. Works while code is running |
+| `remove_hook` | *`address`* | Removes one hook, or all of them without an address. The log is kept |
+
+`arg_types` is a list with one type for each argument. Without it, you see the first
+four as pointers.
+
+| Type | Shows |
+|---|---|
+| `ptr` | An address or other number, in hex |
+| `int`, `int64` | A 32-bit or 64-bit number, in decimal |
+| `str` | A C string, up to 200 bytes |
+| `float`, `double` | A floating-point number |
+| `bytes:16` | The 16 bytes the argument points to. Any size from 1 to 256 |
+| `out:16` | The same, but read when the function returns. For buffers that it fills |
+
+`return_type` takes the same types except `out`. Use `none` to skip the return value,
+for example to hook an address in the middle of a function.
+
+A line in the log looks like this:
+
+```
+#1 strtol(0xe4fff700 "42", 0x0, 10) from libc.so+0x6520c = 42
+```
+
+| In place of | You may see | Meaning |
+|---|---|---|
+| The caller | `from outside` | You made this call yourself, with `call_function` or `call_symbol` |
+| The result | `(not returned yet)` | The function is still running or paused |
+| The result | `(did not return)` | The call was stopped or failed, or the function was left in an unusual way, such as by an exception |
+
+The log holds the last 10,000 calls. Hooks don't appear in `list_breakpoints`.
+[Guides](guides.md#watch-every-call-of-a-function) has a full example.
+
 ## Tracing
 
 Start a trace, then make the call. The trace ends when the call does.
@@ -228,4 +271,40 @@ Separate several instructions with a semicolon: `"mov w0, #7; ret"`. For branche
 give `assemble` the address where the code will go, because the encoding depends
 on it. `patch` does that by itself.
 
-Patches affect the emulator only, never your file. A restart undoes them.
+Patches affect the emulator only, never your file. `restore_snapshot`,
+`reset_emulator` or a restart undoes them.
+
+## Snapshots, reset and switching library
+
+None of these work while a call is paused. Finish or stop it first.
+
+| Tool | Parameters | What it does |
+|---|---|---|
+| `save_snapshot` | none | Saves the emulator's memory and registers. There is one snapshot, so saving again replaces it |
+| `restore_snapshot` | none | Goes back to the snapshot. You can do this as often as you like |
+| `reset_emulator` | none | Loads the same library again, from disk, into a new emulator |
+| `load_library` | `path` | Loads another library, 32-bit or 64-bit, into a new emulator. The path must be absolute |
+
+They differ in what they undo:
+
+| | `restore_snapshot` | `reset_emulator` and `load_library` |
+|---|---|---|
+| Memory, patches and allocations | As they were when saved | Discarded |
+| Locks left by a stopped call | As they were when saved | Gone |
+| Breakpoints and hooks | Kept | Discarded |
+| The hook log | Kept | Discarded |
+| Java objects, open files, signal handlers | Not restored | Discarded |
+| The snapshot | Kept | Discarded |
+
+`save_snapshot` is refused if the library has threads of its own, or if the emulator
+uses more than 512 MB. `restore_snapshot` is refused if libraries were loaded or
+unloaded since you saved.
+
+A snapshot needs about as much Java memory as the emulator uses. If there is not
+enough, the save is refused and the previous snapshot stays. Start Java with a larger
+`-Xmx` to make room.
+
+If `load_library` fails, the emulator you had is still there, unchanged. After a
+restart, the server goes back to the library it was started with.
+
+[Guides](guides.md#try-many-inputs-from-the-same-state) shows how to use them.

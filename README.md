@@ -82,16 +82,18 @@ If a call pauses or takes more than 30 seconds, its result arrives through
 
 ## Tools
 
-There are 44, all described in [Tools](docs/tools.md):
+There are 51, all described in [Tools](docs/tools.md):
 
 | Group | What you can do |
 |---|---|
 | Calling | Call functions by name or address, with numbers, text, bytes or Java objects |
 | Breakpoints and stepping | Pause anywhere, then go on by instruction, block or function |
+| Hooks | Log each call of a function, with its arguments and result, without pausing |
 | Tracing | Record executed instructions and memory accesses, as events or to a file |
 | Modules and symbols | List libraries, exports and native Java methods |
 | Memory and registers | Read, write, search and allocate memory; read and change registers |
 | Assembly | Disassemble, assemble and patch code |
+| Starting over | Save and restore the emulator's state, reset it, or switch to another library |
 
 ## Good to know
 
@@ -99,9 +101,10 @@ There are 44, all described in [Tools](docs/tools.md):
   machine can use it.
 - The default backend, Unicorn2, supports every tool. Dynarmic is the alternative,
   without tracing and with only one kind of step.
-- The library is fixed at startup. To change it, restart the server or run another
-  on a different port.
-- Restarting resets everything, including patches. Your `.so` file is never changed.
+- One server works on one library at a time. The agent can switch to another, or you
+  can run several servers on different ports.
+- Resetting or restarting undoes everything, including patches. Your `.so` file is
+  never changed.
 - Tested on Linux x86_64 only, with Java 11, 17, 21 and 25.
 
 The full list is under [Limitations](docs/configuration.md#limitations).

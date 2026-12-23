@@ -19,6 +19,8 @@ server's log. That is the terminal you started it in or, for a service,
 | Message | Meaning |
 |---|---|
 | "cannot start with this configuration" | The rest of the line says what is wrong: the library, the port or the backend |
+| `the file is cut off` | The file is incomplete. Copy or extract it again |
+| `not an ARM library` | It was built for another processor, such as x86. Use the one from `arm64-v8a` or `armeabi-v7a` |
 | `not an ELF file` | The file is not a native library. Did you give it the APK? See [Use your own library](getting-started.md#8-use-your-own-library) |
 | `Address already in use` | Another program, perhaps an earlier server, uses the port. Stop it, or choose another port |
 | `UnsupportedClassVersionError` | Your Java is older than 11 |
@@ -43,11 +45,15 @@ name other than `localhost` or `127.0.0.1`.
 | Message | Meaning |
 |---|---|
 | "Call FAILED: the emulated code raised an exception" | The code used a bad address, or needed a Java method that unidbg lacks. The log says which. Check your arguments first |
-| "waits for a lock that nothing can release" | An earlier call was stopped or crashed while holding a lock. Restart the server. Until then, `allocate_memory` works with `runtime: true` |
+| "waits for a lock that nothing can release" | An earlier call was stopped or crashed while holding a lock. Use `reset_emulator`, or `restore_snapshot` if you saved one before that call. Until then, `allocate_memory` works with `runtime: true` |
 | "Cannot call function while emulator is running" | An earlier call is paused. Finish it with `continue_execution`, or end it with `stop_execution` |
 | "Emulator is not in debug idle state" | Code is running. Use `poll_events` until it pauses or completes |
 | "Nothing is paused at a breakpoint" | You tried to continue or step, but the call had already ended |
 | "Symbol ... not found" | The library does not export that name. Use its [offset](guides.md#call-a-function-that-has-no-name) |
+| "A call is paused" | Snapshots, `reset_emulator` and `load_library` need the emulator to be idle. Use `continue_execution` or `stop_execution` first |
+| "only a hook: use remove_hook" | There is no breakpoint at that address, but there is a hook |
+| "There is no snapshot" | Save one first. `reset_emulator` and `load_library` discard it |
+| "Loading failed" | The rest of the line says why. The library you had is still loaded |
 | "Unknown parameter" | A misspelt parameter. The message lists the right ones |
 | "takes hex strings such as "0x10", not JSON numbers" | Put numbers in quotes, and remember that they are hex |
 
@@ -86,7 +92,8 @@ was still running. Try again later.
 - **It is a different file.** Check that the emulator and the disassembler have the
   same version of the library.
 
-`list_breakpoints` shows what is set.
+`list_breakpoints` shows what is set. Hooks follow the same rules, and `read_hook_log`
+lists them.
 
 ## The result is wrong
 
@@ -95,7 +102,7 @@ was still running. Try again later.
 - **It is a native Java method.** Its first two arguments must be `"env"` and a
   class.
 - **It takes a 64-bit number on a 32-bit target.** Write it as `"l:0x1234"`.
-- **An earlier patch is still there.** Restart the server to be sure.
+- **An earlier patch or call left something behind.** Use `reset_emulator` to be sure.
 - **`JNI_OnLoad` failed at startup**, so something was never set up.
 - **The code behaves differently in an emulator.** See
   [Compare with a real device](guides.md#compare-with-a-real-device).
@@ -106,6 +113,7 @@ was still running. Try again later.
 - Each event is delivered once. Another client may have taken it.
 - Beyond 10,000 unread events, new trace entries are dropped. Trace a smaller range,
   or use `trace_to_file`.
+- The hook log keeps the last 10,000 calls. `reset_emulator` and `load_library` clear it.
 - A trace covers one call and must be started before it, or during a pause.
 - Traces and most step tools don't work on Dynarmic.
 

@@ -132,12 +132,14 @@ These are for slot 1. For another slot, change the number.
 | Follow the log | `journalctl --user -u unidbg-mcp@1.service -f` |
 | See all slots | `systemctl --user list-units 'unidbg-mcp@*' --all` |
 | Restart | `systemctl --user restart unidbg-mcp@1.service` |
-| Load another library | Edit `~/.config/unidbg/slot-1.conf`, then restart |
+| Load another library for good | Edit `~/.config/unidbg/slot-1.conf`, then restart |
 | Stop until the next login or boot | `systemctl --user stop unidbg-mcp@1.service` |
 | Turn off for good | `systemctl --user disable --now unidbg-mcp@1.service` |
 
-A restart clears everything in the emulator: breakpoints, patches, allocated
-memory and any call in progress.
+A restart clears everything in the emulator: breakpoints, hooks, patches, allocated
+memory and any call in progress. If that is all you want, the agent can do it with
+`reset_emulator`. It can also switch library with `load_library`, until the next
+restart.
 
 ## Update the server
 
@@ -166,7 +168,7 @@ Look at the log first. It usually names the problem.
 | "WARNING: JNI_OnLoad failed" | The library needs something unidbg does not provide | The server still works, but some functions may not |
 | `UnsupportedClassVersionError` | The service uses a Java older than 11 | Correct the paths in `override.conf`, then run `systemctl --user daemon-reload` and restart |
 | The slot runs, but the client has no unidbg tools | The client started before the slot, or has another port | Check the address, then restart the client |
-| Calls fail with "waits for a lock that nothing can release" | An earlier call was stopped or crashed at a bad moment | Restart the slot. [Why this happens](how-it-works.md#slow-and-endless-calls) |
+| Calls fail with "waits for a lock that nothing can release" | An earlier call was stopped or crashed at a bad moment | Use `reset_emulator`. [Why this happens](how-it-works.md#slow-and-endless-calls) |
 
 ## Run from an unidbg source tree
 

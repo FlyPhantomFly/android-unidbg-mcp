@@ -34,10 +34,11 @@ UNIDBG_BACKEND=dynarmic java -jar unidbg-mcp-<version>.jar /path/to/libfoo.so
 The server detects by itself whether the library is 32-bit or 64-bit.
 
 Without a library it still starts, but there is nothing to call, not even
-`libc.so`.
+`libc.so`, until the agent loads one with `load_library`.
 
-You cannot switch libraries while the server runs. Restart it with another path,
-or run several servers on different ports. The
+The agent can switch to another library while the server runs, but a restart goes
+back to the one configured here. To work on several at once, run several servers on
+different ports. The
 [service guide](unidbg-mcp-setup.md) shows how to manage several.
 
 If the library, port number or backend is not valid, the server exits with code 2
@@ -84,17 +85,19 @@ asks first. To work independently, give each its own server.
 The backend emulates the processor. **Unicorn2** is the default and supports every
 tool. Use it unless you have a reason not to.
 
-**Dynarmic** can call functions, work with memory, patch code, stop at breakpoints
-and step out of a function. It cannot trace or do any other kind of step. Consider
+**Dynarmic** can call functions, work with memory, patch code, stop at breakpoints,
+log calls with hooks and step out of a function. It cannot trace or do any other kind of step. Consider
 it when a function you already understand runs too slowly.
 
 It also has some catches:
 
-- While a breakpoint is set, reading or disassembling its address shows a `brk`
-  instruction, which Dynarmic puts there, and not the original code.
+- While a breakpoint or hook is set, reading or disassembling its address shows a `brk`
+  instruction, which Dynarmic puts there, and not the original code. For a hook, that
+  also happens where the function returned to.
 - Native code that uses a bad address, such as `strlen(NULL)`, can take down the
   whole server. On Unicorn2, the call just fails.
 - An endless loop cannot be stopped. Restart the server.
+- A library that crashes while loading, also with `load_library`, ends the server.
 - If Dynarmic meets an instruction it cannot run, the call pauses for good. You
   can still read memory and registers, but then you have to restart the server.
 
@@ -106,9 +109,17 @@ These apply to both backends unless noted.
 
 - One call at a time.
 - A call that is stopped or crashes while it holds a lock leaves it locked, for
-  example inside `malloc`. Later calls that need the lock fail until you restart
-  the server.
+  example inside `malloc`. Later calls that need the lock fail until you use
+  `reset_emulator` or restore a snapshot from before.
 - On 64-bit targets, a call takes at most 8 floating-point arguments.
+
+**Hooks**
+
+- A hook must be on the first instruction of a function. Anywhere else, set
+  `return_type` to `none`.
+- The log keeps the last 10,000 calls.
+- On Unicorn2, `step_into`, `next_block` and `step_until_mnemonic` also stop at a hook
+  they meet, and where a hooked function returns.
 
 **Java**
 
@@ -130,7 +141,11 @@ These apply to both backends unless noted.
 
 **State**
 
-- Everything is lost on a restart: breakpoints, patches and memory.
+- Everything is lost on a restart: breakpoints, hooks, patches, memory and
+  the snapshot.
+- There is one snapshot at a time. It does not include Java objects, open files or
+  signal handlers, and cannot be saved while the library has threads of its own or
+  the emulator uses more than 512 MB.
 
 The project is tested on Linux x86_64 only, with Java 11, 17, 21 and 25.
 
