@@ -66,7 +66,7 @@ You can add two optional lines:
 | Setting | Purpose |
 |---|---|
 | `UNIDBG_BACKEND=dynarmic` | Use Dynarmic in place of Unicorn2. See [Choosing a backend](configuration.md#choosing-a-backend) |
-| `UNIDBG_TRACE_DIR=/a/directory/on/disk` | Where `trace_to_file` puts its files. The default is the temporary directory, which may be in memory |
+| `UNIDBG_TRACE_DIR=/a/directory/on/disk` | Where `trace_to_file` and `save_memory` put their files, and the only place `load_memory` reads from. The default is the temporary directory, which may be in memory |
 
 Next, open `~/.config/systemd/user/unidbg-mcp@.service.d/override.conf`. It names
 a Java 21 installation, in two places. Change both to match yours, or delete the

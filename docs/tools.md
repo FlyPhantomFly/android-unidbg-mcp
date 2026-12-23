@@ -1,6 +1,6 @@
 # Tools
 
-This is the reference for all 51 tools. Your agent already knows their names and
+This is the reference for all 53 tools. Your agent already knows their names and
 parameters, because the server tells it. Use this page to see what is possible,
 or to check what the agent is doing.
 
@@ -219,6 +219,8 @@ a disassembler.
 |---|---|---|
 | `read_memory` | `address`, *`size`* (112) | Shows memory as hex and text, up to 1 MiB |
 | `write_memory` | `address`, `hex_bytes` | Writes bytes |
+| `save_memory` | `module_name`, or `address` and `size`; *`file_name`* | Copies memory to a new file, up to 256 MiB |
+| `load_memory` | `file_name`, `address`, *`offset`* (0), *`size`* | Copies a file, or part of it, into memory |
 | `read_string` | `address`, *`max_length`* (256) | Reads a C string |
 | `read_std_string` | `address` | Reads a C++ `std::string` (libc++, which Android uses) |
 | `read_typed` | `address`, `type`, *`count`* (1) | Reads numbers: `int8` to `int64`, `uint8` to `uint64`, `float`, `double` or `pointer` |
@@ -231,6 +233,17 @@ a disassembler.
 
 `allocate_memory` uses `malloc` when idle and `mmap` during a pause.
 `runtime: true` always uses `mmap`.
+
+`save_memory` and `load_memory` only work in one directory: the one set with
+[`UNIDBG_TRACE_DIR`](configuration.md#settings), or else the temporary directory.
+
+- `save_memory` never overwrites a file. Without `file_name` it chooses an unused name.
+  Parts of the range that are not mapped are saved as zeros, and the reply says how
+  many bytes that is.
+- `load_memory` needs memory that is already mapped, for example from
+  `allocate_memory`. If the data does not fit, nothing is written. `offset` is hex,
+  `size` is decimal.
+- The server never deletes these files.
 
 `search_memory` looks for bytes such as `"48 65 ?? 6c"`, where `??` matches
 anything. Its options are:

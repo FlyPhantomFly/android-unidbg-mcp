@@ -14,8 +14,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -56,7 +54,7 @@ final class TraceFile implements CodeHook {
         this.emulator = emulator;
         this.limit = limit;
         visits = new Visits(emulator);
-        file = createFile(ktrModule == null ? ".txt" : ".ktr"); // readable by this user only
+        file = MemoryFile.create("unidbg-trace-", ktrModule == null ? ".txt" : ".ktr").toFile();
         try {
             if (ktrModule == null) {
                 text = new PrintStream(new BufferedOutputStream(Files.newOutputStream(file.toPath()), 1 << 16));
@@ -72,15 +70,6 @@ final class TraceFile implements CodeHook {
             Files.deleteIfExists(file.toPath());
             throw e;
         }
-    }
-
-    private static File createFile(String suffix) throws IOException {
-        String directory = System.getenv("UNIDBG_TRACE_DIR");
-        if (directory == null || directory.isEmpty()) {
-            return Files.createTempFile("unidbg-trace-", suffix).toFile();
-        }
-        Path path = Files.createDirectories(Paths.get(directory).toAbsolutePath());
-        return Files.createTempFile(path, "unidbg-trace-", suffix).toFile();
     }
 
     File getFile() {

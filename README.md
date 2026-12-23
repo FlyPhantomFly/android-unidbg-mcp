@@ -82,7 +82,7 @@ If a call pauses or takes more than 30 seconds, its result arrives through
 
 ## Tools
 
-There are 51, all described in [Tools](docs/tools.md):
+There are 53, all described in [Tools](docs/tools.md):
 
 | Group | What you can do |
 |---|---|
@@ -91,7 +91,7 @@ There are 51, all described in [Tools](docs/tools.md):
 | Hooks | Log each call of a function, with its arguments and result, without pausing |
 | Tracing | Record executed instructions and memory accesses, as events or to a file |
 | Modules and symbols | List libraries, exports and native Java methods |
-| Memory and registers | Read, write, search and allocate memory; read and change registers |
+| Memory and registers | Read, write, search and allocate memory; copy it to and from files; read and change registers |
 | Assembly | Disassemble, assemble and patch code |
 | Starting over | Save and restore the emulator's state, reset it, or switch to another library |
 

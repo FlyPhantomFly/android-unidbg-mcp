@@ -52,7 +52,7 @@ GitHub runs the same probe on every push to `main` and every PR (`.github/workfl
 
 ## Release (only when the user asks)
 
-1. Set `<version>` in `pom.xml`: patch for fixes, minor for new abilities or a new pin. Update the version in `docs/getting-started.md` and `docs/how-it-works.md` too.
+1. Set `<version>` in `pom.xml`: patch for fixes, minor for new abilities or a new pin. Update the version in `docs/getting-started.md`, `docs/how-it-works.md` and the `unidbg-emulation` skill too.
 2. Build from clean in a copy of the commit. Run the probe on both backends, and also on Java 11, the oldest supported (`--java`). `jni_refs` and `sse_leak` need `jmap` and `jstack` and show `ERROR` if that Java lacks them.
 3. Commit, push, then an annotated tag: `git tag -a vX.Y.Z -m "vX.Y.Z - short summary"`. No AI attribution anywhere.
 4. The GitHub release has two assets: `unidbg-mcp-X.Y.Z.jar` and `SHA256SUMS`. Notes: Fixed, Changed (what now behaves differently), Run.

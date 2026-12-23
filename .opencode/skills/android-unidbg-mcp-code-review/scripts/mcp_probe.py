@@ -22,7 +22,7 @@ class Server:
         self.cwd = tempfile.TemporaryDirectory()  # JVM crash logs land here
         self.log = open(os.path.join(self.cwd.name, "log"), "wb")
         self.p = subprocess.Popen([a.java, *getattr(a, "opts", []), "-Djava.io.tmpdir=" + self.cwd.name, "-jar", a.jar, a.lib, str(self.port)], cwd=self.cwd.name,
-                                  stdin=subprocess.DEVNULL, env={**os.environ, "UNIDBG_BACKEND": a.backend}, stdout=self.log, stderr=subprocess.STDOUT)
+                                  stdin=subprocess.DEVNULL, env={**os.environ, "UNIDBG_BACKEND": a.backend, **getattr(a, "env", {})}, stdout=self.log, stderr=subprocess.STDOUT)
         for _ in range(300):
             if self.p.poll() is not None:
                 self.__exit__()
@@ -80,7 +80,7 @@ class Server:
 
 def catalog(s):
     n = len(s.rpc("tools/list")["result"]["tools"])
-    return n == 51, f"{n} tools (README says 51)"
+    return n == 53, f"{n} tools (README says 53)"
 
 
 def call(s):
@@ -1566,6 +1566,105 @@ def hook_speed(s):
     return total > 5000 and took / total < 0.002, f"{total} calls in {took:.2f} s, {took / total * 1e6:.0f} us each"
 
 
+def memory_file(s):
+    """save_memory and load_memory: exact copies, code that takes effect, and nothing written when refused."""
+    seen, d = {}, s.cwd.name
+    save, load = (lambda **k: s.tool("save_memory", 20, **k) or "no reply"), (lambda **k: s.tool("load_memory", 20, **k) or "no reply")
+    data = lambda name: open(os.path.join(d, name), "rb").read()
+    alloc = lambda n: re.search(r"0x\w+", s.tool("allocate_memory", size=n, runtime=True))[0]
+    read = lambda at, n: bytes.fromhex("".join(l.split(": ", 1)[1][:48] for l in s.tool("read_memory", address=at, size=n).splitlines()))
+    odd = s.sym("atoi")
+    atoi, base = odd & ~1, int(s.libc()["begin"], 16)
+    s.atol()
+    code = read(hex(atoi), 32)
+    s.tool("add_breakpoint", address=hex(odd))  # an instruction of its own on Dynarmic, which must not end up in the file
+    r = save(module_name="libc.so")
+    path = re.search(r" to (/\S+)", r)[1]
+    whole = data(path)
+    size = int(re.search(r"libc\.so 0x\w+ 0x(\w+)", s.tool("list_modules"))[1], 16)
+    seen["module"] = whole[:4] == b"\x7fELF" and len(whole) == size and whole[atoi - base:][:32] == code and read(hex(base + 0x3000), 4096) == whole[0x3000:0x4000]
+    seen["private"] = os.stat(path).st_mode & 0o77 == 0 and os.path.dirname(path) == d
+    call = lambda: s.tool("call_symbol", module_name="libc.so", symbol_name="atoi", args=["s:42"]) or ""
+    seen["breakpoint kept"] = "PAUSED" in call()
+    seen["paused"] = "Saved 64" in save(address=hex(atoi), size=64, file_name="paused.bin") and data("paused.bin")[:32] == code
+    s.tool("continue_execution")
+    s.drain()
+    # a new body for a function that already ran, under a breakpoint
+    body = bytes.fromhex("07207047" if odd & 1 else "0700a0e31eff2fe1" if "ARM32" in s.tool("check_connection") else "e0008052c0035fd6")  # return 7
+    open(os.path.join(d, "body.bin"), "wb").write(b"\0" * 5 + body + b"rest")
+    r = load(file_name="body.bin", address=hex(atoi), offset="0x5", size=len(body))
+    paused = call()
+    s.tool("continue_execution")
+    seen["code"] = "Loaded" in r and "PAUSED" in paused and "ret=0x7" in s.drain()
+    s.tool("remove_breakpoint", address=hex(atoi))
+    seen["code stays"] = "ret=0x7" in call() and read(hex(atoi), 32) == body + code[len(body):]
+    seen["whole path"] = "Loaded" in load(file_name=path, address=hex(atoi), offset=hex(atoi - base), size=32) and "0x2a" in call()
+    big = os.urandom(5 << 20) + b"the end"  # several pieces
+    open(os.path.join(d, "big.bin"), "wb").write(big)
+    at = alloc(len(big))
+    seen["big"] = f"Loaded {len(big)} " in load(file_name="big.bin", address=at) and "Saved" in save(address=at, size=len(big), file_name="big2.bin") and data("big2.bin") == big
+    seen["no overwriting"] = "exists already" in save(address=at, size=4, file_name="big2.bin") and data("big2.bin") == big
+    # beyond the end of a mapping
+    page = int(alloc(0x1000), 16)
+    top = page + 0x1000
+    while "Failed" not in (s.tool("read_memory", address=hex(top), size=1) or "Failed"):
+        top += 0x1000
+    before = read(hex(top - 64), 64)
+    r = load(file_name="big.bin", address=hex(top - 64), size=128)
+    seen["does not fit"] = hex(top) + " is not mapped" in r and read(hex(top - 64), 64) == before
+    r = save(address=hex(top - 64), size=128, file_name="edge.bin")
+    seen["unmapped is zero"] = "64 of them are not mapped" in r and data("edge.bin") == before + b"\0" * 64
+    seen["nothing mapped"] = "nothing is mapped" in save(address="0x100000", size=5 << 20, file_name="none.bin") and not os.path.exists(os.path.join(d, "none.bin"))
+    # out of the directory
+    with tempfile.TemporaryDirectory() as other:
+        secret = os.path.join(other, "secret")
+        open(secret, "w").write("secret" * 10)
+        os.symlink(secret, os.path.join(d, "link"))
+        os.symlink(other, os.path.join(d, "dirlink"))
+        os.mkfifo(os.path.join(d, "fifo"))
+        names = [secret, os.path.relpath(secret, d), "link", "dirlink/secret", "fifo", ".", "", "missing", secret + "2", "a\0b"]
+        r = [load(file_name=n, address=at) for n in names]
+        seen["outside"] = all("there is no file" in x for x in r)
+        r = [save(address=at, size=8, file_name=n) for n in (os.path.join(other, "x"), "../x", "a/b", "", " ", ".", "..", "a\0b", "/")]
+        seen["bad names"] = all("plain file name" in x for x in r) and os.listdir(other) == ["secret"]
+    open(os.path.join(d, "empty"), "w").close()
+    r = [load(file_name="empty", address=at), load(file_name="big.bin", address=at, offset=hex(len(big))), load(file_name="big.bin", address=at, size=len(big) + 1),
+         load(file_name="big.bin", address=at, offset="ffffffffffffffff"), load(file_name="big.bin", address=at, size=0), load(file_name="big.bin", address="ffffffffffffff00"),
+         save(address=at), save(size=4), save(), save(module_name="libc.so", address=at, size=4), save(module_name="nope"), save(address=at, size=0),
+         save(address=at, size=(256 << 20) + 1), save(address="ffffffffffffff00", size=512), save(address="0x7fffffffffffff00", size=512)]
+    seen["refused"] = not [x for x in r if "Loaded" in x or "Saved" in x or x == "no reply"] and read(at, 16) == big[:16]
+    seen["no leftovers"] = [f for f in os.listdir(d) if f.startswith("unidbg-memory")] == [os.path.basename(path)]
+    seen["alive"] = "0x2a" in s.atol()
+    return all(seen.values()), f"{len(seen)} checks, wrong: {[k for k, v in seen.items() if not v]}"
+
+
+def memory_file_dir(a):
+    """UNIDBG_TRACE_DIR is created, may be a link, and is then the only directory. A large file must fit the time and the memory."""
+    seen = {}
+    with tempfile.TemporaryDirectory() as t:
+        real, link = os.path.join(t, "real"), os.path.join(t, "link")
+        os.mkdir(real)
+        os.symlink(real, link)
+        size = 200 << 20
+        with open(os.path.join(real, "large"), "wb") as f:
+            f.write(os.urandom(1 << 20) * 200)
+        for name, d in (("created", os.path.join(t, "a", "b")), ("link", link)):
+            with Server(argparse.Namespace(**{**vars(a), "env": {"UNIDBG_TRACE_DIR": d}, "opts": ["-Xmx300m"]})) as s:
+                r = s.tool("save_memory", 20, module_name="libc.so", file_name="libc") or ""
+                seen[name] = f"{d}/libc" in r and os.path.exists(os.path.join(d, "libc"))
+                base = s.libc()["begin"]
+                seen[name + " load"] = "Loaded" in (s.tool("load_memory", 20, file_name="libc", address=base, size=4096) or "")
+                open(os.path.join(s.cwd.name, "tmp"), "w").write("x")
+                seen[name + " only"] = "there is no file" in (s.tool("load_memory", file_name=os.path.join(s.cwd.name, "tmp"), address=base) or "")
+                if name == "link":
+                    at = re.search(r"0x\w+", s.tool("allocate_memory", 30, size=size, runtime=True))[0]
+                    start = time.time()
+                    ok = "Loaded" in (s.tool("load_memory", 40, file_name="large", address=at) or "") and "Saved" in (s.tool("save_memory", 40, address=at, size=size, file_name="copy") or "")
+                    took = time.time() - start
+                    seen["large"] = ok and took < 20 and open(os.path.join(real, "large"), "rb").read() == open(os.path.join(real, "copy"), "rb").read()
+    return all(seen.values()), f"200 MiB there and back in {took:.1f} s, wrong: {[k for k, v in seen.items() if not v]}"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("jar"); ap.add_argument("lib")
@@ -1584,16 +1683,16 @@ def main():
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
              protocol, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
              lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr,
-             reset, load_other, reset_busy, snapshot, snapshot_speed, hooks, hooks_busy, hook_speed]
+             reset, load_other, reset_busy, snapshot, snapshot_speed, hooks, hooks_busy, hook_speed, memory_file]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 
     jna = lambda abi: os.path.join(os.path.abspath(os.path.expanduser(a.jna)), abi, "libjnidispatch.so")
     jobs = [(c.__name__, c, a.lib) for c in cases]
-    jobs += [("bad_config", bad_config, None), ("snapshot_memory", snapshot_memory, None), ("arm32", arm32, jna("armeabi-v7a")),
+    jobs += [("bad_config", bad_config, None), ("snapshot_memory", snapshot_memory, None), ("memory_file_dir", memory_file_dir, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
     jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth,
-                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, hooks, hooks_busy)]
+                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, hooks, hooks_busy, memory_file)]
     jobs.append(("load_hangs", load_hangs, jna("arm64-v8a")))
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]
 

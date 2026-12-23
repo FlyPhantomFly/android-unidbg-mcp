@@ -5,7 +5,7 @@ piece of Android code running on your computer. You don't need it to get started
 but it helps when something pauses, times out or gives a result you didn't
 expect.
 
-It describes version 1.7.0. To install the server, see
+It describes version 1.8.0. To install the server, see
 [Getting started](getting-started.md). For a list of every tool, see
 [Tools](tools.md).
 
@@ -267,6 +267,11 @@ its address as an argument, and read it afterwards. When the emulator is idle,
 the memory comes from Android's own `malloc`. During a pause it comes from `mmap`
 instead, because calling `malloc` would disturb the paused code. Blocks from
 `malloc` can only be freed while the emulator is idle.
+
+Everything `read_memory` shows passes through the conversation with your agent, which
+is slow and costly for large data. `save_memory` and `load_memory` copy between the
+emulator and a file instead. They only use one directory, because the server has no
+login and should not give access to the rest of your files.
 
 ## Starting over
 

@@ -57,6 +57,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.file.FileAlreadyExistsException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -194,6 +195,17 @@ public class McpTools {
         tools.add(toolSchema("write_memory", "Write hex-encoded bytes to memory at address.",
                 param("address", "string", "Hex address"),
                 param("hex_bytes", "string", "Hex-encoded bytes, e.g. \"48656c6c6f\". Also accepts: data, hex_data, bytes.")));
+        tools.add(toolSchema("save_memory", "Copy memory to a file on the server's machine, up to 256 MiB. Give module_name for a whole library, such as one that decrypted itself, or address and size.",
+                param("module_name", "string", "Optional. Module name"),
+                param("address", "string", "Optional. Hex address"),
+                param("size", "integer", "Optional. Number of bytes, decimal"),
+                param("file_name", "string", "Optional. Name for the new file, without a directory. Default: an unused name")));
+        tools.add(toolSchema("load_memory", "Copy a file into memory that is already mapped, such as from allocate_memory. " +
+                        "Only reads files in the directory that save_memory writes to.",
+                param("file_name", "string", "Name of the file, or its path in that directory"),
+                param("address", "string", "Hex address to write to"),
+                param("offset", "string", "Optional. Hex offset in the file to start from. Default 0"),
+                param("size", "integer", "Optional. Number of bytes, decimal. Default: the rest of the file")));
         tools.add(toolSchema("list_memory_map", "List all memory mapped regions with base, size and permissions"));
         tools.add(toolSchema("search_memory", "Search memory for hex pattern (with ?? wildcards) or text string.",
                 param("pattern", "string", "Hex bytes, ?? matches any byte, or text if type='string'"),
@@ -896,6 +908,8 @@ public class McpTools {
             case "check_connection": return checkConnection();
             case "read_memory": return readMemory(args);
             case "write_memory": return writeMemory(args);
+            case "save_memory": return saveMemory(args);
+            case "load_memory": return loadMemory(args);
             case "list_memory_map": return listMemoryMap();
             case "search_memory": return searchMemory(args);
             case "get_registers": return getRegisters();
@@ -1059,6 +1073,66 @@ public class McpTools {
         } catch (Exception e) {
             return errorResult("Failed to write memory at 0x" + Long.toHexString(address) + ": " + exMsg(e));
         }
+    }
+
+    /** LOCAL EXTENSION, see {@link MemoryFile}. */
+    private JSONObject saveMemory(JSONObject args) {
+        String moduleName = args.getString("module_name");
+        boolean range = args.containsKey("address") && args.containsKey("size");
+        if ((moduleName == null) != range || moduleName != null && (args.containsKey("address") || args.containsKey("size"))) {
+            return errorResult("Give either module_name, or address and size.");
+        }
+        long address, size;
+        if (moduleName == null) {
+            address = parseAddress(args.getString("address"));
+            size = args.getIntValue("size");
+        } else {
+            Module module = emulator.getMemory().findModule(moduleName);
+            if (module == null) {
+                return errorResult("Module not found: " + moduleName);
+            }
+            address = module.base;
+            size = module.size;
+        }
+        if (size < 1 || size > MemoryFile.MAX_SIZE) {
+            return errorResult("size must be between 1 and " + MemoryFile.MAX_SIZE);
+        }
+        JSONObject error = checkRange(address, size);
+        if (error != null) return error;
+        Map<Long, BreakPoint> lifted = isDynarmic() ? liftBreakPoints(at -> at < address + size && at + 4 > address) : Collections.emptyMap();
+        try {
+            return textResult(MemoryFile.save(this::readParts, address, (int) size, args.getString("file_name")));
+        } catch (FileAlreadyExistsException e) {
+            return errorResult("Failed to save memory: " + e.getMessage() + " exists already. Choose another file_name.");
+        } catch (Exception e) {
+            return errorResult("Failed to save memory: " + exMsg(e));
+        } finally {
+            setAgain(lifted);
+        }
+    }
+
+    /** LOCAL EXTENSION, see {@link MemoryFile}. */
+    private JSONObject loadMemory(JSONObject args) {
+        long address = parseAddress(args.getString("address"));
+        long offset = parseAddress(args.getString("offset"));
+        Integer size = args.getInteger("size");
+        if (size != null && size < 1) {
+            return errorResult("size must be between 1 and " + MemoryFile.MAX_SIZE);
+        }
+        JSONObject error = checkRange(address, size == null ? 1 : size);
+        if (error != null) return error;
+        try {
+            return textResult(MemoryFile.load(args.getString("file_name"), offset, size, address, this::readParts, this::writeCode));
+        } catch (Exception e) {
+            return errorResult("Failed to load the file: " + exMsg(e));
+        }
+    }
+
+    /** Addresses that would be cut to 32 bits or run over the end. */
+    private JSONObject checkRange(long address, long size) {
+        long end = address + size;
+        return address >= 0 && end > 0 && (emulator.is64Bit() || end <= 1L << 32) ? null :
+                errorResult("0x" + Long.toHexString(address) + " with " + size + " bytes is outside the address space.");
     }
 
     private JSONObject listMemoryMap() {

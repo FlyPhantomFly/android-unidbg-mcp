@@ -34,7 +34,7 @@ ss -tnH state close-wait 'sport = :9239' | wc -l     # leaked SSE clients
 To try another library for a while, use the `load_library` tool (v1.5.0 and newer). The steps below change it for good.
 
 1. `file target.so`: it must be an ARM or ARM aarch64 ELF; the word size is detected. Loading it executes `JNI_OnLoad`.
-2. Edit or create `slot-N.conf` with an unused port. For long traces, add `UNIDBG_TRACE_DIR=/a/directory/on/disk`: the default is `/tmp`, which may be in memory.
+2. Edit or create `slot-N.conf` with an unused port. For long traces and for `save_memory` / `load_memory`, which use only that directory, add `UNIDBG_TRACE_DIR=/a/directory/on/disk`: the default is `/tmp`, which may be in memory.
 3. `systemctl --user restart unidbg-mcp@N.service` (or `enable --now` for a new slot).
 4. Check the journal for `loaded <path> at 0x...` and `listening on ...`.
 5. Register a new slot in **both** clients: `~/.config/opencode/opencode.json` and `~/.claude/mcp/<name>.json`, each running `npx -y mcp-remote http://127.0.0.1:PORT/sse`.

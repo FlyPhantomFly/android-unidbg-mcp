@@ -5,7 +5,7 @@ description: Drive the unidbg MCP server to run Android ARM and ARM64 native cod
 
 # Emulating with the unidbg MCP server
 
-Behaviour below is that of v1.7.0 (2026-12-23). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.8.0 (2026-12-23). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
@@ -33,7 +33,7 @@ Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUS
 | Dynarmic shows `brk` at an address | A breakpoint is set there. Remove it to see the real instruction. |
 | Tracing a wide range | Every instruction is an event. Trace one function; the trace ends with the call. Beyond 10,000 unpolled events, later ones are dropped and counted. A poll returns 200 events (`max_events`) and says how many are waiting; poll on until `call_completed`. |
 | `Call FAILED` | The native code crashed or needed a Java method unidbg lacks. The slot journal names it. |
-| `read_memory` over 1 MiB is refused | Read in chunks. |
+| `read_memory` over 1 MiB is refused | Use `save_memory` (v1.8.0 and newer), or read in chunks. |
 | A call returns nonsense, or an option has no effect | v1.3.1 and older ignore misspelt parameters without a word; newer versions refuse them. The list is called `args`, not `arguments`. |
 | Dynarmic: the server is gone after a call | Native code used a bad pointer, or (v1.3.1 and older) the address was not code. Call only addresses inside a module's code, and prefer Unicorn2 while exploring: there the same mistake is just an error. |
 | A stop where you set no breakpoint | v1.3.2 and older: `step_over` or `step_out` was interrupted by a breakpoint, and its own stop was still waiting. Continue. |
@@ -83,6 +83,14 @@ JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass 
 
 - A Java native method with no `Java_...` export: `list_jni_natives` gives its address, class and signature.
 - A long run: `trace_to_file` before the call, instead of `trace_code`, whose events are dropped after 10,000. The call's result names the file and the hottest code. Search the file with `grep` rather than reading it whole: a line is 100 to 150 bytes. Unicorn2 only. Delete the file afterwards; unless the slot sets `UNIDBG_TRACE_DIR`, it is in the temporary directory, which may be in memory.
+
+## Memory to and from files (v1.8.0 and newer)
+
+- More than a few KB: `save_memory` / `load_memory` instead of hex in the conversation. Analyse the file with host tools.
+- A library that decrypts itself: `save_memory` with `module_name` once it is loaded. The file starts at the module's base, so file position = offset. It is raw memory, not a valid ELF file. The code under breakpoints and hooks is saved as the original, also on Dynarmic.
+- A device dump: put the file into the slot's `UNIDBG_TRACE_DIR` (temporary directory if unset), `allocate_memory`, then `load_memory`. Files elsewhere are refused; do not work around that by linking.
+- `load_memory` needs mapped memory and writes nothing if the data does not fit. `offset` is hex, `size` decimal. It cannot map memory at an address of your choice.
+- `save_memory` never overwrites, and saves unmapped parts as zeros: read the reply. Delete the files afterwards; they may hold keys.
 
 ## Reporting
 

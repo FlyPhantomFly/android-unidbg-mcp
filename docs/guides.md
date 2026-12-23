@@ -15,6 +15,7 @@ what should happen.
 - [Watch every call of a function](#watch-every-call-of-a-function)
 - [Find the code that touches some memory](#find-the-code-that-touches-some-memory)
 - [Record everything a function does](#record-everything-a-function-does)
+- [Copy memory to and from files](#copy-memory-to-and-from-files)
 - [Try many inputs from the same state](#try-many-inputs-from-the-same-state)
 - [Switch to another library](#switch-to-another-library)
 - [Compare with a real device](#compare-with-a-real-device)
@@ -256,6 +257,39 @@ after `=>` the values it changed:
 
 Real lines start with the time. These files grow fast, so search them with `grep`
 and delete them when you are done.
+
+## Copy memory to and from files
+
+Some libraries keep their code or data encrypted in the file and decrypt it while they
+load. Once a library is loaded, save it as it is in memory and open that file in your
+disassembler:
+
+```
+save_memory { module_name: "libc.so", file_name: "libc-memory.bin" }
+  Saved 983040 bytes from 0x12030000 to /tmp/libc-memory.bin
+```
+
+The file starts at the library's base, so a position in it is the same as the offset in
+memory. It is a plain copy of memory: load it into your disassembler as a raw binary, not
+as an ELF file.
+
+The other way round, `load_memory` brings in data that is too large to pass as hex, such
+as an encrypted file that a function should decrypt. Copy the file into the same
+directory, reserve memory, and load it:
+
+```
+allocate_memory { size: 4096 }
+  0x12209000 (4096 bytes, malloc)
+
+load_memory { file_name: "libc-memory.bin", address: "0x12209000", size: 4096 }
+  Loaded 4096 bytes from /tmp/libc-memory.bin to 0x12209000
+```
+
+Then pass `0x12209000` to the function. Without `size`, the whole file is loaded, so
+reserve at least as much memory as the file is long.
+
+The directory is the temporary one unless you set
+[`UNIDBG_TRACE_DIR`](configuration.md#settings). Files outside it are refused.
 
 ## Try many inputs from the same state
 

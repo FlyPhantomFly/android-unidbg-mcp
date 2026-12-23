@@ -53,6 +53,8 @@ name other than `localhost` or `127.0.0.1`.
 | "A call is paused" | Snapshots, `reset_emulator` and `load_library` need the emulator to be idle. Use `continue_execution` or `stop_execution` first |
 | "only a hook: use remove_hook" | There is no breakpoint at that address, but there is a hook |
 | "There is no snapshot" | Save one first. `reset_emulator` and `load_library` discard it |
+| "there is no file ... in ..." | `load_memory` only reads files in the directory that the message names. Copy the file there, or set [`UNIDBG_TRACE_DIR`](configuration.md#settings) |
+| "is not mapped ... nothing was written" | There is less memory at that address than the file needs. Reserve enough with `allocate_memory` |
 | "Loading failed" | The rest of the line says why. The library you had is still loaded |
 | "Unknown parameter" | A misspelt parameter. The message lists the right ones |
 | "takes hex strings such as "0x10", not JSON numbers" | Put numbers in quotes, and remember that they are hex |

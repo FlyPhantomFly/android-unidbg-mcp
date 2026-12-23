@@ -23,7 +23,7 @@ Or use environment variables. If you set both, the command line wins.
 | 1st | `UNIDBG_LIB` | none | The library to load |
 | 2nd | `UNIDBG_PORT` | `9239` | The port to listen on |
 | | `UNIDBG_BACKEND` | `unicorn2` | `unicorn2` or `dynarmic`, see [Choosing a backend](#choosing-a-backend) |
-| | `UNIDBG_TRACE_DIR` | temporary directory | Where `trace_to_file` puts its files. Created if missing |
+| | `UNIDBG_TRACE_DIR` | temporary directory | Where `trace_to_file` and `save_memory` put their files, and the only place `load_memory` reads from. Created if missing |
 
 For example:
 
@@ -156,7 +156,10 @@ The project is tested on Linux x86_64 only, with Java 11, 17, 21 and 25.
 - It has no login. Any program on your machine can use it.
 - unidbg is not a sandbox. Loading a library already runs some of its code. Use a
   disposable virtual machine for anything you don't trust.
-- Trace files can contain keys and other secrets from the emulated memory. Only
+- `load_memory` reads files only from the directory in `UNIDBG_TRACE_DIR`, or the
+  temporary directory if that is not set, and `save_memory` writes only there.
+  `load_library` can load a library from anywhere.
+- Trace files and saved memory can contain keys and other secrets from the emulated memory. Only
   your user can read them, but nothing deletes them for you.
 
 ## Building from source
