@@ -37,12 +37,14 @@ import unicorn.Arm64Const;
 import unicorn.ArmConst;
 import unicorn.UnicornConst;
 
+import java.io.ByteArrayOutputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -161,7 +163,7 @@ public class McpTools {
         tools.add(toolSchema("step_over", "Step over current instruction (skip function calls)."));
         tools.add(toolSchema("step_into", "Execute N instructions then stop.",
                 param("count", "integer", "Number of instructions. Default 1.")));
-        tools.add(toolSchema("step_out", "Run until current function returns (bp at LR)."));
+        tools.add(toolSchema("step_out", "Run until the current function returns."));
         tools.add(toolSchema("next_block", "Break at next basic block start. Unicorn only."));
         tools.add(toolSchema("step_until_mnemonic", "Break when specified mnemonic executes. Unicorn only.",
                 param("mnemonic", "string", "e.g. 'bl', 'ret'. Lowercase.")));
@@ -251,10 +253,16 @@ public class McpTools {
     }
 
     /** LOCAL UB-18: Keystone aborts the JVM when the assembly text is missing. */
-    private JSONObject checkRequired(String name, JSONObject args) {
+    private JSONObject checkArguments(String name, JSONObject args) {
         for (Object tool : getToolSchemas()) {
-            JSONArray required = ((JSONObject) tool).getJSONObject("inputSchema").getJSONArray("required");
-            if (required == null || !name.equals(((JSONObject) tool).getString("name"))) {
+            if (!name.equals(((JSONObject) tool).getString("name"))) {
+                continue;
+            }
+            JSONObject schema = ((JSONObject) tool).getJSONObject("inputSchema");
+            JSONObject error = checkNumbers(schema.getJSONObject("properties"), args);
+            if (error != null) return error;
+            JSONArray required = schema.getJSONArray("required");
+            if (required == null) {
                 continue;
             }
             for (Object param : required) {
@@ -266,9 +274,22 @@ public class McpTools {
         return null;
     }
 
+    /** Text is read as hex, so the JSON number 16 would silently become 0x16. */
+    private static JSONObject checkNumbers(JSONObject properties, JSONObject args) {
+        for (Map.Entry<String, Object> arg : args.entrySet()) {
+            JSONObject property = properties == null ? null : properties.getJSONObject(arg.getKey());
+            Object value = arg.getValue();
+            boolean number = value instanceof Number && property != null && "string".equals(property.getString("type"));
+            if (number || value instanceof JSONArray && ((JSONArray) value).stream().anyMatch(item -> item instanceof Number)) {
+                return errorResult("'" + arg.getKey() + "' takes hex strings such as \"0x10\", not JSON numbers.");
+            }
+        }
+        return null;
+    }
+
     public JSONObject callTool(String name, JSONObject args) {
-        JSONObject missing = checkRequired(name, args);
-        if (missing != null) return missing;
+        JSONObject invalid = checkArguments(name, args);
+        if (invalid != null) return invalid;
         if (isExecutionTool(name)) {
             return dispatchTool(name, args);
         }
@@ -487,13 +508,30 @@ public class McpTools {
 
     private final Map<Long, BreakPoint> stepBreakPoints = new HashMap<>();
 
-    /** Pause at address during this call, unless a breakpoint already does. */
-    private void addStepBreakPoint(long address) {
+    private long readSp() {
+        long sp = emulator.getBackend().reg_read(emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_SP : ArmConst.UC_ARM_REG_SP).longValue();
+        return emulator.is64Bit() ? sp : sp & 0xffffffffL;
+    }
+
+    /**
+     * Pause at address during this call, unless a breakpoint already does. Not while SP is below minSp: then a
+     * deeper call of a recursive function got there first.
+     */
+    private void addStepBreakPoint(long address, long minSp) {
         long code = codeAddress(address);
         Debugger debugger = emulator.attach();
         if (!debugger.getBreakPoints().containsKey(code)) {
-            BreakPoint breakPoint = debugger.addBreakPoint(address, this::skipRepeatedHit);
-            breakPoint.setTemporary(true);
+            // Not temporary: that would remove it at the first hit, also when we go on.
+            BreakPoint breakPoint = debugger.addBreakPoint(address, (emulator, at) -> {
+                if (skipRepeatedHit(emulator, at) || Long.compareUnsigned(readSp(), minSp) < 0) {
+                    return true;
+                }
+                BreakPoint own = stepBreakPoints.remove(code);
+                if (own != null && debugger.getBreakPoints().get(code) == own) {
+                    debugger.removeBreakPoint(code);
+                }
+                return false;
+            });
             stepBreakPoints.put(code, breakPoint);
             breakPointAdded(code);
         }
@@ -716,6 +754,58 @@ public class McpTools {
         return textResult(sb.toString());
     }
 
+    private static final int PAGE = 0x1000;
+
+    private static long pageEnd(long address) {
+        return (address & -PAGE) + PAGE;
+    }
+
+    private byte[] tryRead(long address, long size) {
+        try {
+            return emulator.getBackend().mem_read(address, size);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** The readable parts of a range by address: one unmapped page makes a read of the whole range fail. */
+    private Map<Long, byte[]> readParts(long address, int size) {
+        byte[] all = tryRead(address, size);
+        if (all != null) {
+            return Collections.singletonMap(address, all);
+        }
+        Map<Long, byte[]> parts = new LinkedHashMap<>();
+        long end = address + size;
+        boolean mapped = tryRead(address, 1) != null || tryRead(end - 1, 1) != null; // not every mapping is in the memory map
+        for (MemoryMap map : emulator.getMemory().getMemoryMap()) {
+            mapped |= map.base < end && map.base + map.size > address;
+        }
+        ByteArrayOutputStream part = new ByteArrayOutputStream();
+        long partStart = address;
+        for (long page = address; mapped && page < end; page = pageEnd(page)) {
+            byte[] data = tryRead(page, Math.min(pageEnd(page), end) - page);
+            if (data != null) {
+                part.write(data, 0, data.length);
+                continue;
+            }
+            if (part.size() > 0) {
+                parts.put(partStart, part.toByteArray());
+                part.reset();
+            }
+            partStart = pageEnd(page);
+        }
+        if (part.size() > 0) {
+            parts.put(partStart, part.toByteArray());
+        }
+        return parts;
+    }
+
+    /** Up to max bytes, fewer if the readable memory ends before that. */
+    private byte[] readUpTo(long address, int max) {
+        byte[] data = readParts(address, max).get(address);
+        return data != null ? data : emulator.getBackend().mem_read(address, 1); // throws the reason
+    }
+
     private JSONObject searchMemory(JSONObject args) {
         String patternStr = args.getString("pattern");
         String type = args.containsKey("type") ? args.getString("type") : "hex";
@@ -725,6 +815,12 @@ public class McpTools {
         String scope = args.getString("scope");
         if (scope != null && !scope.isEmpty() && !"stack".equalsIgnoreCase(scope) && !"heap".equalsIgnoreCase(scope)) {
             return errorResult("scope must be 'stack' or 'heap'.");
+        }
+        if (!"hex".equalsIgnoreCase(type) && !"string".equalsIgnoreCase(type)) {
+            return errorResult("type must be 'hex' or 'string'.");
+        }
+        if ((startStr == null) != (endStr == null)) {
+            return errorResult("start and end must be given together.");
         }
         String permission = args.getString("permission");
         int maxResults = args.containsKey("max_results") ? args.getIntValue("max_results") : 50;
@@ -763,6 +859,10 @@ public class McpTools {
             return errorResult("Invalid hex pattern: " + patternStr);
         }
 
+        if (patternBytes.length == 0) {
+            return errorResult("pattern is empty.");
+        }
+
         List<long[]> ranges = new ArrayList<>();
         if ("stack".equalsIgnoreCase(scope)) {
             UnidbgPointer sp = emulator.getContext().getStackPointer();
@@ -795,10 +895,9 @@ public class McpTools {
             }
         }
 
-        Backend backend = emulator.getBackend();
         Memory memory = emulator.getMemory();
         List<String> results = new ArrayList<>();
-        int chunkSize = 0x10000;
+        int chunkSize = Math.max(0x10000, patternBytes.length * 2);
 
         for (long[] range : ranges) {
             long rangeStart = range[0];
@@ -808,22 +907,19 @@ public class McpTools {
 
             for (long addr = rangeStart; addr < rangeEnd && results.size() < maxResults; addr += step) {
                 int readSize = (int) Math.min(chunkSize, rangeEnd - addr);
-                byte[] chunk;
-                try {
-                    chunk = backend.mem_read(addr, readSize);
-                } catch (Exception e) {
-                    continue;
-                }
-                for (int i = 0; i <= chunk.length - patternBytes.length && results.size() < maxResults; i++) {
-                    if (matchPattern(chunk, i, patternBytes, maskBytes)) {
-                        long matchAddr = addr + i;
-                        StringBuilder sb = new StringBuilder();
-                        sb.append("0x").append(Long.toHexString(matchAddr));
-                        Module module = memory.findModuleByAddress(matchAddr);
-                        if (module != null) {
-                            sb.append("  (").append(module.name).append("+0x").append(Long.toHexString(matchAddr - module.base)).append(')');
+                for (Map.Entry<Long, byte[]> part : readParts(addr, readSize).entrySet()) {
+                    byte[] data = part.getValue();
+                    for (int i = 0; i <= data.length - patternBytes.length && results.size() < maxResults; i++) {
+                        if (matchPattern(data, i, patternBytes, maskBytes)) {
+                            long matchAddr = part.getKey() + i;
+                            StringBuilder sb = new StringBuilder();
+                            sb.append("0x").append(Long.toHexString(matchAddr));
+                            Module module = memory.findModuleByAddress(matchAddr);
+                            if (module != null) {
+                                sb.append("  (").append(module.name).append("+0x").append(Long.toHexString(matchAddr - module.base)).append(')');
+                            }
+                            results.add(sb.toString());
                         }
-                        results.add(sb.toString());
                     }
                 }
             }
@@ -931,6 +1027,9 @@ public class McpTools {
         }
         String name = raw.toUpperCase();
         long value = parseAddress(args.getString("value"));
+        if (emulator.is32Bit() && value >>> 32 != 0) {
+            return errorResult("The value does not fit a 32-bit register.");
+        }
         try {
             int regId = resolveRegister(name);
             emulator.getBackend().reg_write(regId, value);
@@ -1151,9 +1250,7 @@ public class McpTools {
                 sb.append(String.format("0x%x  %s%s", addr, location, temp));
                 try {
                     byte[] code = backend.mem_read(addr, 4);
-                    boolean thumb = emulator.is32Bit() && (addr & 1) != 0;
-                    long disAddr = thumb ? (addr & ~1L) : addr;
-                    Instruction[] insns = emulator.disassemble(disAddr, code, thumb, 1);
+                    Instruction[] insns = emulator.disassemble(addr, code, bp.isThumb(), 1);
                     if (insns.length > 0) {
                         sb.append(String.format("  ; %s %s", insns[0].getMnemonic(), insns[0].getOpStr()));
                     }
@@ -1203,7 +1300,7 @@ public class McpTools {
                 return stepCommand(1);
             }
             long next = pc + insn.getSize();
-            addStepBreakPoint(thumb ? next | 1 : next);
+            addStepBreakPoint(thumb ? next | 1 : next, readSp());
             prepareResume();
             return "c";
         });
@@ -1224,12 +1321,43 @@ public class McpTools {
     }
 
     private JSONObject stepOut() {
-        return resume("Resumed, will break when the current function returns to LR.", () -> {
-            long lr = emulator.getBackend().reg_read(emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_LR : ArmConst.UC_ARM_REG_LR).longValue();
-            addStepBreakPoint(emulator.is64Bit() ? lr : lr & 0xffffffffL);
+        return resume("Resumed, will break when the current function returns. If the call itself is the current function, it runs to its end.", () -> {
+            breakAtReturn();
             prepareResume();
             return "c";
         });
+    }
+
+    /** LR holds the return address only until the function makes a call of its own, so ask the unwinder. */
+    private void breakAtReturn() throws ReflectiveOperationException {
+        long lr = emulator.getBackend().reg_read(emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_LR : ArmConst.UC_ARM_REG_LR).longValue();
+        long fp = emulator.getBackend().reg_read(emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_FP : ArmConst.UC_ARM_REG_R7).longValue();
+        if (emulator.is32Bit()) {
+            lr &= 0xffffffffL;
+            fp &= 0xffffffffL;
+        }
+        // getFrames() does not tell a finished stack from one it could not read
+        Method step = Unwinder.class.getDeclaredMethod("unw_step", Emulator.class, Frame.class);
+        step.setAccessible(true);
+        Frame caller = (Frame) step.invoke(emulator.getUnwinder(), emulator, null);
+        long sp = readSp();
+        if (caller == null) {
+            addStepBreakPoint(lr, sp);
+            return;
+        }
+        long address = caller.ip.peer;
+        if (address == emulator.getReturnAddress()) {
+            return; // the call ends there
+        }
+        // The unwinder gives an address inside the call instruction.
+        if (emulator.is64Bit() || (address & 1) == 0 || ARM.adjust_ip(caller.ip.share(4, 0)).peer == address) {
+            address += 4;
+        } else {
+            address += 2;
+        }
+        // With unwind information fp is what SP will be after the return; without, it is only the frame register.
+        boolean guessed = address == lr && caller.fp != null && caller.fp.peer == fp;
+        addStepBreakPoint(address, guessed || caller.fp == null ? sp : Math.max(sp, caller.fp.peer));
     }
 
     private JSONObject nextBlock() {
@@ -1286,6 +1414,9 @@ public class McpTools {
     private JSONObject traceRead(JSONObject args) {
         long begin = parseAddress(args.getString("begin"));
         long end = parseAddress(args.getString("end"));
+        if (Long.compareUnsigned(begin, end) > 0) { // the backends take that as "everything"
+            return errorResult("begin must not be above end.");
+        }
         String breakOnStr = args.getString("break_on");
         final long breakOn = breakOnStr != null ? parseAddress(breakOnStr) : -1;
         try {
@@ -1324,6 +1455,9 @@ public class McpTools {
     private JSONObject traceWrite(JSONObject args) {
         long begin = parseAddress(args.getString("begin"));
         long end = parseAddress(args.getString("end"));
+        if (Long.compareUnsigned(begin, end) > 0) { // the backends take that as "everything"
+            return errorResult("begin must not be above end.");
+        }
         String breakOnStr = args.getString("break_on");
         final long breakOn = breakOnStr != null ? parseAddress(breakOnStr) : -1;
         try {
@@ -1415,6 +1549,9 @@ public class McpTools {
     private JSONObject traceCode(JSONObject args) {
         long begin = parseAddress(args.getString("begin"));
         long end = parseAddress(args.getString("end"));
+        if (Long.compareUnsigned(begin, end) > 0) { // the backends take that as "everything"
+            return errorResult("begin must not be above end.");
+        }
         String breakOnStr = args.getString("break_on");
         final long breakOn = breakOnStr != null ? parseAddress(breakOnStr) : -1;
         try {
@@ -1559,7 +1696,7 @@ public class McpTools {
         JSONObject sizeError = checkReadSize("max_length", maxLength, 1);
         if (sizeError != null) return sizeError;
         try {
-            byte[] data = emulator.getBackend().mem_read(address, maxLength);
+            byte[] data = readUpTo(address, maxLength);
             int len = 0;
             while (len < data.length && data[len] != 0) {
                 len++;
@@ -1568,6 +1705,8 @@ public class McpTools {
             String result = "\"" + str + "\" (" + len + "B)";
             if (len == maxLength) {
                 result += " [truncated]";
+            } else if (len == data.length) {
+                result += " [readable memory ends here]";
             }
             return textResult(result);
         } catch (Exception e) {
@@ -1824,7 +1963,7 @@ public class McpTools {
 
             if (retVal > 0x1000 && previewSize > 0) {
                 try {
-                    byte[] previewData = emulator.getBackend().mem_read(retVal, previewSize);
+                    byte[] previewData = readUpTo(retVal, previewSize);
                     String str = tryPrintableString(previewData);
                     if (str != null) {
                         sb.append(" \"").append(str).append('"');

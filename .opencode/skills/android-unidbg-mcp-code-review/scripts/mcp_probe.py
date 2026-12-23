@@ -12,23 +12,27 @@ from concurrent.futures import ThreadPoolExecutor
 
 
 class Server:
-    def __init__(self, a):
+    def __init__(self, a, retries=3):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
         self.dynarmic = a.backend == "dynarmic"
         self.jstack = os.path.join(os.path.dirname(a.java), "jstack")
         self.cwd = tempfile.TemporaryDirectory()  # JVM crash logs land here
+        self.log = open(os.path.join(self.cwd.name, "log"), "wb")
         self.p = subprocess.Popen([a.java, "-Djava.io.tmpdir=" + self.cwd.name, "-jar", a.jar, a.lib, str(self.port)], cwd=self.cwd.name,
-                                  stdin=subprocess.DEVNULL, env={**os.environ, "UNIDBG_BACKEND": a.backend}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                  stdin=subprocess.DEVNULL, env={**os.environ, "UNIDBG_BACKEND": a.backend}, stdout=self.log, stderr=subprocess.STDOUT)
         for _ in range(300):
             if self.p.poll() is not None:
+                self.__exit__()
+                if self.p.returncode == 1 and retries:  # most likely the port was taken meanwhile
+                    return self.__init__(a, retries - 1)
                 raise RuntimeError(f"runner exited {self.p.returncode}")
-            try:
-                socket.create_connection(("127.0.0.1", self.port), 1).close()
-                return
-            except OSError:
-                time.sleep(0.2)
+            # Not a test connection: a server of another probe may have taken the port meanwhile.
+            with open(self.log.name, "rb") as log:
+                if b"listening on" in log.read():
+                    return
+            time.sleep(0.2)
         self.__exit__()
         raise RuntimeError("runner never listened")
 
@@ -37,6 +41,7 @@ class Server:
     def __exit__(self, *_):
         self.p.kill()
         self.p.wait()
+        self.log.close()
         self.cwd.cleanup()
 
     def rpc(self, method, params=None, timeout=8):
@@ -182,6 +187,106 @@ def stepping(s):
     block, finished = run("atoi", ("next_block", {}))
     ok = lines == ([4, 12, 16, 20], True) and out == ([20], True) and block[0] not in (None, 0) and finished
     return ok, f"into/into2/mnemonic/over {lines} step_out {out} next_block {block, finished}"
+
+
+def step_out_late(s):
+    """step_out after the function has made calls of its own (LR is stale), and in a recursive function."""
+    c = dict(module_name="libc.so")
+    pc = lambda: int((re.search(r'breakpoint_hit","pc":"0x(\w+)', s.tool("poll_events", timeout_ms=3000) or "") or [0, "0"])[1], 16)
+    sp = lambda: re.search(r"SP=0x(\w+)", s.tool("get_registers"))[1]
+    atoi, strtol = s.sym("atoi"), s.sym("strtol")
+    s.tool("add_breakpoint", address=hex(strtol + 0x58), temporary=True)  # behind its first inner call
+    s.tool("call_symbol", symbol_name="atoi", args=["s:42"], **c)
+    seen = [pc() == strtol + 0x58]
+    s.tool("step_out")
+    seen.append(pc() == atoi + 20)
+    s.tool("continue_execution")
+    seen.append("0x2a" in s.drain())
+    f = strtol  # overwritten with a recursive function
+    for i, x in enumerate(("stp x29, x30, [sp, #-16]!", "mov x29, sp", f"cbz x0, #{hex(f + 24)}", "sub x0, x0, #1",
+                           f"bl #{hex(f)}", "nop", "ldp x29, x30, [sp], #16", "ret")):
+        s.tool("patch", address=hex(f + 4 * i), assembly=x)
+    s.tool("add_breakpoint", address=hex(f + 16))
+    s.tool("call_function", address=hex(f), args=["0x3"])
+    seen.append(pc() == f + 16)
+    outer = sp()
+    s.tool("remove_breakpoint", address=hex(f + 16))
+    s.tool("add_breakpoint", address=hex(f), temporary=True)
+    s.tool("continue_execution")
+    seen.append(pc() == f)
+    s.tool("step_out")  # deeper calls return to the same address first
+    seen.append(pc() == f + 20 and sp() == outer)
+    s.tool("continue_execution")
+    s.drain()
+    if not s.dynarmic:
+        s.tool("add_breakpoint", address=hex(f + 16), temporary=True)
+        s.tool("call_function", address=hex(f), args=["0x3"])
+        pc()
+        s.tool("step_over")
+        seen.append(pc() == f + 20 and sp() == outer)
+        s.tool("continue_execution")
+        s.drain()
+    seen.append("No breakpoints" in s.tool("list_breakpoints"))
+    return all(seen), f"late step_out, then recursion: {seen}"
+
+
+def slow_tool(s):
+    """A tool that outlives the 30 s limit while a call is paused must not leave the server refusing everything."""
+    s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="atol", temporary=True)
+    s.atol()
+    s.tool("poll_events", timeout_ms=1000)
+    size = 0x100000
+    a = int(re.search(r"0x(\w+)", s.tool("allocate_memory", size=size))[1], 16)
+    s.tool("write_memory", address=hex(a), hex_bytes="00" * size)
+    # Zeros that never quite match cost size * pattern length: measure, then ask for about 38 s.
+    find = lambda n: s.tool("search_memory", 170, pattern="00" * n + "01", start=hex(a), end=hex(a + size)) or ""
+    find(2000)
+    start = time.time()
+    find(2000)
+    n, slow, done = int(2000 * 38 / (time.time() - start)), "", ""
+    while "STILL RUNNING" not in slow and n < size // 4:  # the estimate can be too low
+        slow = find(n)
+        n = n * 3 // 2
+    for _ in range(20):
+        done = s.tool("poll_events", 15, timeout_ms=8000) or ""
+        if "call_completed" in done:
+            break
+    after = s.tool("list_modules") or ""
+    s.tool("continue_execution")
+    ok = "STILL RUNNING" in slow and "call_completed" in done and "libc.so" in after and "0x2a" in s.drain()
+    return ok, f"slow tool -> {slow[:13]!r}, afterwards -> {after[:40]!r}"
+
+
+def memory_edges(s):
+    """Searches and strings next to unmapped memory."""
+    a = int(re.search(r"libc\+\+\.so\D+0x(\w+)", s.tool("list_modules"))[1], 16) + 0x9100
+    s.tool("write_memory", address=hex(a), hex_bytes="c0dec0de99887766")
+    found = [hex(a) in s.tool("search_memory", pattern="c0dec0de99887766", **where)
+             for where in (dict(module_name="libc++.so"), dict(start=hex(a - 0x8100), end=hex(a + 0x100)))]
+    m = int(re.search(r"0x(\w+)", s.tool("allocate_memory", size=0x3000, runtime=True))[1], 16)
+    end = m
+    while "Failed" not in (s.tool("read_memory", address=hex(end), size=1) or "Failed"):
+        end += 0x1000
+    s.tool("write_memory", address=hex(end - 16), hex_bytes="68656c6c6f" + "00" * 11)
+    found.append('"hello" (5B)' in s.tool("read_string", address=hex(end - 16)))
+    s.tool("write_memory", address=hex(end - 3), hex_bytes="616263")
+    found.append('"abc" (3B) [readable' in s.tool("read_string", address=hex(end - 3)))
+    found.append("Failed" in s.tool("read_string", address=hex(end)))
+    return all(found), f"module/range/string/unterminated string/unmapped: {found}"
+
+
+def odd_values(s):
+    """Values that used to be taken for something else without a word."""
+    c = dict(module_name="libc.so")
+    r = [s.tool("call_symbol", symbol_name="abs", args=[16], **c), s.tool("read_memory", address=305419896, size=4),
+         s.tool("search_memory", pattern="00", start="0x12000000"), s.tool("search_memory", pattern="00", type="text"),
+         s.tool("search_memory", pattern="")]
+    want = ["not JSON numbers", "not JSON numbers", "given together", "type must be", "empty"]
+    if not s.dynarmic:
+        r += [s.tool(t, begin="0x20", end="0x10") for t in ("trace_code", "trace_read", "trace_write")]
+        want += ["above end"] * 3
+    ok = [w in (x or "") for w, x in zip(want, r)]
+    return all(ok) and "0x2a" in (s.atol() or ""), f"refused: {ok}"
 
 
 def tracing(s):
@@ -361,6 +466,10 @@ def arm32(s):
     seen = ["ARM32" in s.tool("check_connection"), "ret=0x2a" in call("strtol", "s:2a", "null", "10")]
     at = s.sym("atoi")
     seen.append(bool(at & 1) and "movs r1, #0" in s.tool("disassemble", address=hex(at), count=1))
+    s.tool("add_breakpoint", address=hex(at))
+    seen.append(s.dynarmic or "movs r1, #0" in s.tool("list_breakpoints"))  # Dynarmic shows its trap
+    s.tool("remove_breakpoint", address=hex(at))
+    seen.append("does not fit" in s.tool("set_register", name="R9", value="0x123456789"))
     if s.dynarmic:
         s.tool("add_breakpoint_by_symbol", symbol_name="atoi", **c)
         seen.append("PAUSED" in call("atoi", "s:42"))
@@ -384,7 +493,7 @@ def arm32(s):
         s.tool("poll_events", timeout_ms=2000)
         s.tool("step_over")  # a taken branch, not a call
         seen.append(hex((at & ~1) + 12) in s.tool("poll_events", timeout_ms=2000))
-    return all(seen), f"arch/args/disassemble/break/step/resume/patch/step_over blo: {seen}"
+    return all(seen), f"arch/args/disassemble/listed as Thumb/wide value refused/break/step/resume/patch/step_over blo: {seen}"
 
 
 def jni(s):
@@ -564,7 +673,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=8)
     a = ap.parse_args()
     a.jar, a.lib = os.path.abspath(a.jar), os.path.abspath(a.lib)
-    cases = [catalog, call, loopback_only, web_origin, assemble_address, patch_after_run, breakpoint_twice, patch_breakpoint,
+    cases = [catalog, call, loopback_only, web_origin, assemble_address, step_out_late, slow_tool, memory_edges, odd_values, patch_after_run, breakpoint_twice, patch_breakpoint,
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
              wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, threads, jni_refs, sse_leak]

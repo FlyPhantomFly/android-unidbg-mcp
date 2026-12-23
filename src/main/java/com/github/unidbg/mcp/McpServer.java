@@ -251,7 +251,7 @@ public class McpServer {
             synchronized (operation) {
                 detached = operation.detached;
                 operation.finished = true;
-                if (outer == null) {
+                if (outer == null || detached) { // detaching refused other tools, also while a call is paused
                     debugIdle = true;
                 }
                 operation.reply.complete(result);
