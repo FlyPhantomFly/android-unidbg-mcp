@@ -189,12 +189,13 @@ def breakpoint_cycle(s):
 
 def stepping(s):
     if s.dynarmic:
+        after_call = hex(s.sym("atoi") + 20)  # before anything runs: tools are refused while it does
         s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="strtol", temporary=True)
         s.tool("call_symbol", module_name="libc.so", symbol_name="atoi", args=["s:42"])
         s.tool("poll_events", timeout_ms=2000)
         refused = "cannot run single" in (s.tool("step_into") or "")
         s.tool("step_out")
-        back = hex(s.sym("atoi") + 20) in (s.tool("poll_events", timeout_ms=3000) or "")
+        back = after_call in (s.tool("poll_events", timeout_ms=3000) or "")
         s.tool("continue_execution")
         return refused and back and "0x2a" in s.drain(), f"step_into refused={refused}, step_out={back}"
     wait = lambda: s.tool("poll_events", timeout_ms=3000) or ""
@@ -648,7 +649,7 @@ def step_leftover(s):
     if s.dynarmic:
         return True, "not applicable on Dynarmic"
     c = dict(module_name="libc.so")
-    atoi = s.sym("atoi")
+    atoi, strtol = s.sym("atoi"), hex(s.sym("strtol"))
     seen = []
     for own in (False, True):
         s.tool("add_breakpoint", address=hex(atoi + 16), temporary=True)  # bl strtol
@@ -658,7 +659,7 @@ def step_leftover(s):
         s.tool("call_symbol", symbol_name="atoi", args=["s:42"], **c)
         s.tool("poll_events", timeout_ms=1000)
         s.tool("step_over")
-        seen.append(hex(s.sym("strtol")) in (s.tool("poll_events", timeout_ms=2000) or ""))
+        seen.append(strtol in (s.tool("poll_events", timeout_ms=2000) or ""))
         s.tool("stop_execution")
         s.drain()
         listed = s.tool("list_breakpoints") or ""
