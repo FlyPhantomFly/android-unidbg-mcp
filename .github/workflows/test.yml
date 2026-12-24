@@ -26,7 +26,26 @@ jobs:
         with:
           distribution: temurin
           java-version: ${{ matrix.java }}
-          cache: maven
+      # Not setup-java's own cache: it needs an identical pom.xml, so every
+      # version change downloaded everything again.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: maven-${{ hashFiles('pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: maven-
+      # Maven Central sometimes answers 429 (too many requests).
+      - name: Download dependencies
+        run: |
+          for wait in 15 30 60 0; do
+            ./mvnw -B -ntp dependency:go-offline && exit 0
+            if [ "$wait" -gt 0 ]; then
+              echo "Download failed; trying again in $wait seconds"
+              sleep "$wait"
+            fi
+          done
+          exit 1
       - name: Build
         run: ./mvnw -B -ntp -DskipTests clean package
       - name: Fetch unidbg's sample libraries
