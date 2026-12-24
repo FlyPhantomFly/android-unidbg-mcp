@@ -385,7 +385,7 @@ public class McpServer {
     JSONObject switchTarget(String library) {
         McpTools old = mcpTools;
         if (old.isRunning()) {
-            return McpTools.errorResult(stuck ? STUCK : "A call is paused. End it with continue_execution or stop_execution first.");
+            return McpTools.errorResult("A call is paused. End it with continue_execution or stop_execution first.");
         }
         try {
             Target target = targetLoader.load(library, emulator -> loading = old.forEmulator(emulator));
@@ -422,9 +422,6 @@ public class McpServer {
         if (call == null || !tools.isCalling()) {
             return McpTools.errorResult("No call is in progress.");
         }
-        if (stuck) {
-            return McpTools.errorResult(STUCK);
-        }
         call.stopRequested = true;
         long start = System.nanoTime(), lastRunning = start;
         while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5)) {
@@ -441,7 +438,7 @@ public class McpServer {
                 tools.abortWait();
             }
         }
-        return McpTools.errorResult("The call did not stop. The Dynarmic backend cannot interrupt looping native code; restart the server.");
+        return McpTools.errorResult("The call did not stop. Restart the server.");
     }
 
     /**
@@ -482,18 +479,6 @@ public class McpServer {
         return call != null && call.stopRequested;
     }
 
-    /**
-     * LOCAL UB-31: Dynarmic's native code reports an instruction it cannot run and then aborts the process, whatever we do. We
-     * only have the time until we return to it, so never do: the state can still be read, and the client decides when to restart.
-     */
-    static final String STUCK = "Dynarmic cannot run the instruction at this address, and going on or stopping here would end the server. " +
-            "Read what you need, then restart the server. The Unicorn2 backend can stop such a call.";
-    private volatile boolean stuck;
-
-    boolean isStuck() {
-        return stuck;
-    }
-
     /** LOCAL UB-14: trace events beyond this are counted, not kept, until the client polls. */
     private static final int MAX_QUEUED_TRACE_EVENTS = 10000;
     private final AtomicLong droppedEvents = new AtomicLong();
@@ -508,10 +493,6 @@ public class McpServer {
             return;
         }
         Operation paused = "breakpoint_hit".equals(event.getString("event")) ? activeOperation : null;
-        if (paused != null && mcpTools.isDynarmicAborting()) {
-            stuck = true;
-            event.put("note", STUCK);
-        }
         if (paused == null) {
             addEvent(event);
             return;
@@ -520,8 +501,8 @@ public class McpServer {
             addEvent(event); // before the reply, or a client that polls at once would miss it
             stopCount++;
             debugIdle = true;
-            paused.detach(McpTools.textResult("PAUSED at " + event.getString("pc") + " before returning. " + (stuck ? STUCK :
-                    "Inspect state, then continue_execution; the result will arrive as a call_completed event via poll_events.")));
+            paused.detach(McpTools.textResult("PAUSED at " + event.getString("pc") + " before returning. " + 
+                    "Inspect state, then continue_execution; the result will arrive as a call_completed event via poll_events."));
         }
     }
 
@@ -963,7 +944,7 @@ public class McpServer {
                 "## Backend Capabilities\n" +
                 "- Unicorn/Unicorn2: FULL (all tools)\n" +
                 "- Hypervisor: PARTIAL (limited hw breakpoints, 1 code trace, no next_block/step_until_mnemonic)\n" +
-                "- Dynarmic: MINIMAL (calls, memory, patches, breakpoints and step_out; no trace or other steps; a breakpoint address reads as brk)\n" +
+                "- Dynarmic: PARTIAL (all but next_block)\n" +
                 "- KVM: MINIMAL (breakpoints only, no trace/step)\n\n" +
                 "## Tips\n" +
                 "- Prefer add_breakpoint_by_symbol/add_breakpoint_by_offset over find_symbol + add_breakpoint.\n" +

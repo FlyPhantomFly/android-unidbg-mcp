@@ -604,29 +604,6 @@ public class McpTools {
                 "A lock that the code held, such as malloc's, stays locked until reset_emulator, or restore_snapshot if the snapshot is from before.");
     }
 
-    /** LOCAL UB-31: whether Dynarmic's native code will abort once this callback returns, as it does after all but a breakpoint. */
-    boolean isDynarmicAborting() {
-        if (!isDynarmic()) {
-            return false;
-        }
-        boolean interrupt = false;
-        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) { // the innermost first
-            switch (frame.getMethodName()) {
-                case "notifyCallSVC":
-                    interrupt = true;
-                    break;
-                case "handleInterpreterFallback":
-                    return true;
-                case "handleExceptionRaised":
-                    return !interrupt;
-                case "emu_start":
-                    return false;
-                default:
-            }
-        }
-        return false;
-    }
-
     private boolean isDynarmic() {
         return emulator.getBackend().getClass().getSimpleName().contains("Dynarmic");
     }
@@ -645,7 +622,6 @@ public class McpTools {
                 } else {
                     emulator.getBackend().removeJitCodeCache(from, to);
                 }
-                leaveBlock();
             }
         }
     }
@@ -695,9 +671,7 @@ public class McpTools {
     }
 
     void breakPointAdded(long address) {
-        if (!isDynarmic()) {
-            leaveBlock();
-        } else if (emulator.isRunning() && codeAddress(address) == readPc()) {
+        if (isDynarmic() && emulator.isRunning() && codeAddress(address) == readPc()) {
             // Dynarmic is about to run the instruction we are paused at and expects the real one there
             callDynarmic("liftBreakPoint", new Class<?>[]{long.class}, codeAddress(address));
         }
@@ -720,12 +694,6 @@ public class McpTools {
         throw new IllegalStateException("no " + name);
     }
 
-    /** LOCAL UB-02: while paused, the rest of the current block is already translated: leave it on resume. */
-    private void leaveBlock() {
-        leaveBlockOnResume = emulator.isRunning() && !isDynarmic();
-    }
-
-    private boolean leaveBlockOnResume;
     private long skipBreakpointOnce = -1;
 
     /** Breakpoint callback: true means do not stop. */
@@ -782,41 +750,19 @@ public class McpTools {
         return emulator.is64Bit() ? pc : pc & 0xffffffffL;
     }
 
-    /**
-     * Runs on the debugger thread just before resuming. Writing PC makes Unicorn leave the current
-     * block, at the price of visiting the current instruction again. Returns true if that happens.
-     */
+    /** Runs on the debugger thread just before resuming. Returns true if the current instruction is visited again. */
     private boolean prepareResume() {
-        skipBreakpointOnce = -1;
         long pc = readPc();
         boolean again = blockStart == pc;
         blockStart = -1;
-        if (again) {
-            skipBreakpointOnce = pc;
-        }
-        if (!leaveBlockOnResume) {
-            return again;
-        }
-        leaveBlockOnResume = false;
-        boolean thumb = emulator.is32Bit() && ARM.isThumb(emulator.getBackend());
-        emulator.getBackend().reg_write(emulator.is64Bit() ? Arm64Const.UC_ARM64_REG_PC : ArmConst.UC_ARM_REG_PC, thumb ? pc | 1 : pc);
-        if (emulator.attach().getBreakPoints().containsKey(pc)) {
-            skipBreakpointOnce = pc;
-        }
-        if (activeTraceFile != null) {
-            activeTraceFile.revisit(pc);
-        }
-        if (activeTraceCode != null) {
-            traceCodeVisits.revisit(pc);
-        }
-        return true;
+        skipBreakpointOnce = again ? pc : -1;
+        return again;
     }
 
     /** Resume in the way that prepare returns, or up to the next breakpoint for null. It runs on the debugger thread, once it is sure that we are paused. */
     private JSONObject resume(String message, Callable<Consumer<DebuggerLoop>> prepare) {
         int stop = server.getStopCount();
         if (!isPaused()) return nothingPaused();
-        if (server.isStuck()) return errorResult(McpServer.STUCK);
         return server.runOnDebuggerThread(() -> {
             // The call may have ended meanwhile, or another client resumed it, perhaps up to the next stop.
             if (!isPaused() || server.getStopCount() != stop) return nothingPaused();
@@ -998,8 +944,8 @@ public class McpTools {
 
     private static String getBackendCapabilities(String backendClass) {
         if (backendClass.contains("Unicorn")) return "FULL";
-        if (backendClass.contains("Hypervisor")) return "PARTIAL";
-        if (backendClass.contains("Dynarmic") || backendClass.contains("Kvm")) return "MINIMAL";
+        if (backendClass.contains("Hypervisor") || backendClass.contains("Dynarmic")) return "PARTIAL";
+        if (backendClass.contains("Kvm")) return "MINIMAL";
         return "unknown";
     }
 
@@ -1829,7 +1775,6 @@ public class McpTools {
     private static final Pattern CALL_MNEMONIC = Pattern.compile("bl(x|r|ra[ab]z?)?|blx?(eq|ne|hs|cs|lo|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)");
 
     private JSONObject stepOver() {
-        if (isDynarmic()) return noSingleStep();
         // LOCAL UB-10: the debugger's "n" always breaks at the next address, so it runs away on a taken branch.
         return resume("Stepping over.", () -> {
             long pc = readPc();
@@ -1846,12 +1791,7 @@ public class McpTools {
         });
     }
 
-    private static JSONObject noSingleStep() {
-        return errorResult("Dynarmic cannot run single instructions. Use breakpoints or step_out, or the Unicorn2 backend.");
-    }
-
     private JSONObject stepInto(JSONObject args) {
-        if (isDynarmic()) return noSingleStep();
         int count = args.containsKey("count") ? args.getIntValue("count") : 1;
         if (count < 1) return errorResult("count must be at least 1.");
         return resume("Stepping " + count + " insn.", () -> stepInstructions(count));
@@ -1908,7 +1848,6 @@ public class McpTools {
             return errorResult("next_block is not supported on " + backendClass + " backend. Only Unicorn/Unicorn2 backends support BlockHook.");
         }
         return resume("Resuming, break at next block.", () -> {
-            leaveBlockOnResume = false; // re-entering here would count as the next block
             prepareResume();
             return DebuggerLoop::stepToNextBlock;
         });
@@ -1920,9 +1859,9 @@ public class McpTools {
             return errorResult("mnemonic must be an instruction name such as 'bl' or 'b.ne'.");
         }
         String backendClass = emulator.getBackend().getClass().getSimpleName();
-        if (backendClass.contains("Hypervisor") || backendClass.contains("Dynarmic") || backendClass.contains("Kvm")) {
+        if (backendClass.contains("Hypervisor") || backendClass.contains("Kvm")) {
             return errorResult("step_until_mnemonic is not supported on " + backendClass +
-                    " backend. Only Unicorn/Unicorn2 backends support per-instruction hook (setFastDebug).");
+                    " backend. Only Unicorn/Unicorn2 and Dynarmic backends support per-instruction hook (setFastDebug).");
         }
         return resume("Resuming, break on '" + mnemonic + "'.", () -> {
             prepareResume();
@@ -1982,7 +1921,6 @@ public class McpTools {
                 return false;
             });
             activeTraceRead.setRedirect(new PrintStream(OutputStream.nullOutputStream())); // the events are enough; do not fill the log
-            leaveBlock();
             StringBuilder msg = new StringBuilder("Trace read started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
             if (breakOn != -1) {
                 msg.append(", will break on address 0x").append(Long.toHexString(breakOn));
@@ -2023,7 +1961,6 @@ public class McpTools {
                 return false;
             });
             activeTraceWrite.setRedirect(new PrintStream(OutputStream.nullOutputStream())); // the events are enough; do not fill the log
-            leaveBlock();
             StringBuilder msg = new StringBuilder("Trace write started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
             if (breakOn != -1) {
                 msg.append(", will break on address 0x").append(Long.toHexString(breakOn));
@@ -2092,9 +2029,6 @@ public class McpTools {
 
     /** LOCAL EXTENSION, see {@link TraceFile}. */
     private JSONObject traceToFile(JSONObject args) {
-        if (isDynarmic()) {
-            return errorResult("Dynarmic cannot trace. Use the Unicorn2 backend.");
-        }
         String moduleName = args.getString("module_name");
         String format = args.containsKey("format") ? args.getString("format") : "text";
         long limit = args.containsKey("max_instructions") ? args.getLongValue("max_instructions") : 1_000_000;
@@ -2142,7 +2076,6 @@ public class McpTools {
         }
         try {
             activeTraceFile = new TraceFile(emulator, begin, end, ktr ? module : null, limit);
-            leaveBlock();
             return textResult("Recording 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end) + " to " + activeTraceFile.getFile() +
                     ". The file is complete when the call has ended.");
         } catch (Exception e) {
@@ -2158,7 +2091,8 @@ public class McpTools {
         }
     }
 
-    private TraceFile.Visits traceCodeVisits;
+    /** Paused by break_on: a trace that starts now begins with the next instruction. */
+    private boolean inTraceCode;
 
     private JSONObject traceCode(JSONObject args) {
         long begin = parseAddress(args.getString("begin"));
@@ -2175,12 +2109,11 @@ public class McpTools {
             }
             lastTraceWriteRegs = null;
             lastTraceInsn = null;
-            TraceFile.Visits visits = traceCodeVisits = new TraceFile.Visits(emulator);
+            // The trace begins with the instruction we are paused at: break_on must not stop there again
+            long[] pausedAt = {emulator.isRunning() && !inTraceCode ? readPc() : -1};
             activeTraceCode = emulator.traceCode(begin, end, (emu, address, insn) -> {
-                boolean wasPaused = visits.wasPausedAt(address);
-                if (visits.isRepeat(address)) { // LOCAL UB-02: leaving the block visits the instruction again
-                    return;
-                }
+                boolean wasPaused = address == pausedAt[0];
+                pausedAt[0] = -1;
                 JSONObject event = new JSONObject(true);
                 event.put("event", "trace_code");
                 event.put("address", "0x" + Long.toHexString(address));
@@ -2222,11 +2155,15 @@ public class McpTools {
                 }
                 server.queueEvent(event);
                 if (breakOn != -1 && address == breakOn && !wasPaused) {
-                    emu.attach().debug("trace_code break_on address hit: 0x" + Long.toHexString(address));
+                    inTraceCode = true;
+                    try {
+                        emu.attach().debug("trace_code break_on address hit: 0x" + Long.toHexString(address));
+                    } finally {
+                        inTraceCode = false;
+                    }
                 }
             });
             activeTraceCode.setRedirect(new PrintStream(OutputStream.nullOutputStream())); // the events are enough; do not fill the log
-            leaveBlock();
             StringBuilder msg = new StringBuilder("Trace code started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
             if (breakOn != -1) {
                 msg.append(", will break on PC 0x").append(Long.toHexString(breakOn));
@@ -2700,7 +2637,7 @@ public class McpTools {
                 emulator.getBackend().setFastDebug(true);
             }
             nextBlock.setBoolean(debugger, false);
-            if (emulator.getBackend().getClass().getSimpleName().contains("Unicorn")) {
+            if (emulator.getBackend().getClass().getSimpleName().contains("Unicorn") || isDynarmic()) {
                 emulator.getBackend().setSingleStep(0);
             }
         } catch (ReflectiveOperationException e) {
@@ -2767,9 +2704,6 @@ public class McpTools {
     }
 
     private BigInteger readD(int number) {
-        if (isDynarmic()) {
-            throw new UnsupportedOperationException("Dynarmic gives no access to the floating-point registers of a 32-bit target");
-        }
         if (number > 15) {
             throw new UnsupportedOperationException("unidbg gives no access to D16 to D31 of a 32-bit target");
         }

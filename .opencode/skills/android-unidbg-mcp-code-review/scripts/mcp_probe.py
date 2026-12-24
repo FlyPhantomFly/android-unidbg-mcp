@@ -188,16 +188,6 @@ def breakpoint_cycle(s):
 
 
 def stepping(s):
-    if s.dynarmic:
-        after_call = hex(s.sym("atoi") + 20)  # before anything runs: tools are refused while it does
-        s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="strtol", temporary=True)
-        s.tool("call_symbol", module_name="libc.so", symbol_name="atoi", args=["s:42"])
-        s.tool("poll_events", timeout_ms=2000)
-        refused = "cannot run single" in (s.tool("step_into") or "")
-        s.tool("step_out")
-        back = after_call in (s.tool("poll_events", timeout_ms=3000) or "")
-        s.tool("continue_execution")
-        return refused and back and "0x2a" in s.drain(), f"step_into refused={refused}, step_out={back}"
     wait = lambda: s.tool("poll_events", timeout_ms=3000) or ""
 
     def run(stop_at, *steps):
@@ -217,8 +207,13 @@ def stepping(s):
     atoi = s.sym("atoi")
     lines = run("atoi", ("step_into", {}), ("step_into", {"count": 2}), ("step_until_mnemonic", {"mnemonic": "bl"}), ("step_over", {}))
     out = run("strtol", ("step_out", {}))
-    block, finished = run("atoi", ("next_block", {}))
-    ok = lines == ([4, 12, 16, 20], True) and out == ([20], True) and block[0] not in (None, 0) and finished
+    if s.dynarmic:
+        s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="atoi", temporary=True)
+        s.tool("call_symbol", module_name="libc.so", symbol_name="atoi", args=["s:42"])
+        block, finished = ["not supported" in s.tool("next_block")], "Resumed" in s.tool("continue_execution") and "0x2a" in s.drain()
+    else:
+        block, finished = run("atoi", ("next_block", {}))
+    ok = lines == ([4, 12, 16, 20], True) and out == ([20], True) and block[0] not in (None, 0, False) and finished
     return ok, f"into/into2/mnemonic/over {lines} step_out {out} next_block {block, finished}"
 
 
@@ -251,14 +246,13 @@ def step_out_late(s):
     seen.append(pc() == f + 20 and sp() == outer)
     s.tool("continue_execution")
     s.drain()
-    if not s.dynarmic:
-        s.tool("add_breakpoint", address=hex(f + 16), temporary=True)
-        s.tool("call_function", address=hex(f), args=["0x3"])
-        pc()
-        s.tool("step_over")
-        seen.append(pc() == f + 20 and sp() == outer)
-        s.tool("continue_execution")
-        s.drain()
+    s.tool("add_breakpoint", address=hex(f + 16), temporary=True)
+    s.tool("call_function", address=hex(f), args=["0x3"])
+    pc()
+    s.tool("step_over")
+    seen.append(pc() == f + 20 and sp() == outer)
+    s.tool("continue_execution")
+    s.drain()
     seen.append("No breakpoints" in s.tool("list_breakpoints"))
     return all(seen), f"late step_out, then recursion: {seen}"
 
@@ -318,9 +312,8 @@ def odd_values(s):
          s.tool("search_memory", pattern="00", start="0x12000000"), s.tool("search_memory", pattern="00", type="text"),
          s.tool("search_memory", pattern="")]
     want = ["not JSON numbers", "not JSON numbers", "given together", "type must be", "empty"]
-    if not s.dynarmic:
-        r += [s.tool(t, begin="0x20", end="0x10") for t in ("trace_code", "trace_read", "trace_write")]
-        want += ["above end"] * 3
+    r += [s.tool(t, begin="0x20", end="0x10") for t in ("trace_code", "trace_read", "trace_write")]
+    want += ["above end"] * 3
     ok = [w in (x or "") for w, x in zip(want, r)]
     return all(ok) and "0x2a" in (s.atol() or ""), f"refused: {ok}"
 
@@ -352,8 +345,6 @@ def call_data(s):
 
 def tracing(s):
     r = s.tool("trace_code", **s.libc()) or ""
-    if s.dynarmic:
-        return "Failed" in r, "refused on Dynarmic"
     s.atol()
     first = "trace_code" in (s.tool("poll_events", timeout_ms=2000, max_events=10000) or "")
     s.atol()
@@ -362,8 +353,6 @@ def tracing(s):
 
 
 def edit_while_paused(s):
-    if s.dynarmic:
-        return True, "not applicable on Dynarmic"
     s.atol()  # translate it first
     s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="atol", temporary=True)
     s.atol()
@@ -379,7 +368,7 @@ def edit_while_paused(s):
 
 def idle_resume(s):
     r = [s.tool(t) or "" for t in ("continue_execution", "step_into", "step_out")]
-    refusals = ("Nothing is paused", "cannot run single") if s.dynarmic else ("Nothing is paused",)
+    refusals = ("Nothing is paused",)
     return all(any(m in x for m in refusals) for x in r) and "0x2a" in (s.atol() or ""), "resume tools refused while idle"
 
 
@@ -431,11 +420,9 @@ def wide_search(s):
 
 def leftover_stop(s):
     """A stop condition the call never reaches must not stop the next call."""
-    if s.dynarmic:
-        return True, "not applicable on Dynarmic"
     got = []
     # atoi's last block (+20 ldp, +24 ret) has neither an "ands" nor a next block; strlen has both
-    for tool, args in (("step_until_mnemonic", {"mnemonic": "ands"}), ("next_block", {}), ("step_into", {"count": 12})):
+    for tool, args in (("step_until_mnemonic", {"mnemonic": "ands"}), *([] if s.dynarmic else [("next_block", {})]), ("step_into", {"count": 12})):
         s.tool("add_breakpoint", address=hex(s.sym("atoi") + 20), temporary=True)
         s.tool("call_symbol", module_name="libc.so", symbol_name="atoi", args=["s:42"])
         s.tool("poll_events", timeout_ms=2000)
@@ -480,12 +467,6 @@ def stop_call(s):
     seen.append(stop_during("call_symbol", symbol_name="sem_timedwait", args=[hex(int(buf, 16) + 32), buf], **c))
     at = s.sym("getpid")
     s.tool("patch", address=hex(at), assembly="b #" + hex(at))
-    if s.dynarmic:
-        with ThreadPoolExecutor(1) as pool:
-            pool.submit(s.tool, "call_function", 3, address=hex(at))
-            time.sleep(0.3)
-            seen.append("cannot interrupt" in (s.tool("stop_execution", 15) or ""))
-        return all(seen), f"waiting call stopped, looping call reported as unstoppable: {seen}"
     seen += [stop_during("call_function", address=hex(at)) for _ in range(5)]
     s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c)
     s.tool("call_symbol", symbol_name="atoi", args=["s:1"], **c)
@@ -494,8 +475,6 @@ def stop_call(s):
 
 
 def event_limit(s):
-    if s.dynarmic:
-        return True, "not applicable on Dynarmic"
     buf = re.search(r"0x\w+", s.tool("allocate_memory", size=0x40000))[0]
     s.tool("trace_code", **s.libc())
     s.tool("call_symbol", 60, module_name="libc.so", symbol_name="memset", args=[buf, "0", "0x40000"])
@@ -507,8 +486,6 @@ def event_limit(s):
 
 
 def failed_call(s):
-    if s.dynarmic:
-        return True, "not applicable: Dynarmic aborts on a bad access"
     r = s.tool("call_symbol", module_name="libc.so", symbol_name="atoi", args=["0x10"]) or ""
     return "Call FAILED" in r and "0x2a" in (s.atol() or ""), f"crash inside native code -> {r[:40]!r}"
 
@@ -528,32 +505,26 @@ def arm32(s):
     at = s.sym("atoi")
     seen.append(bool(at & 1) and "movs r1, #0" in s.tool("disassemble", address=hex(at), count=1))
     s.tool("add_breakpoint", address=hex(at))
-    seen.append(s.dynarmic or "movs r1, #0" in s.tool("list_breakpoints"))  # Dynarmic shows its trap
+    seen.append("movs r1, #0" in s.tool("list_breakpoints"))
     s.tool("remove_breakpoint", address=hex(at))
     seen.append("does not fit" in s.tool("set_register", name="R9", value="0x123456789"))
-    if s.dynarmic:
-        s.tool("add_breakpoint_by_symbol", symbol_name="atoi", **c)
-        seen.append("PAUSED" in call("atoi", "s:42"))
-        s.tool("continue_execution")
-        seen.append("ret=0x2a" in s.drain())
-    else:
-        s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c)
-        seen.append("PAUSED" in call("atoi", "s:42"))
-        s.tool("poll_events", timeout_ms=2000)
-        s.tool("step_into")
-        seen.append(hex((at & ~1) + 2) in s.tool("poll_events", timeout_ms=2000))
-        s.tool("continue_execution")
-        seen.append("ret=0x2a" in s.drain())
-        s.tool("patch", address=hex(at), assembly="movs r0, #7")
-        s.tool("patch", address=hex(at + 2), assembly="bx lr")
-        seen.append("ret=0x7 " in call("atoi", "s:42"))
-        for i, x in enumerate(("movs r0, #1", "cmp r0, #5", f"blo #{hex((at & ~1) + 12)}", "nop", "nop", "bx lr", "nop", "bx lr")):
-            s.tool("patch", address=hex(at + 2 * i), assembly=x)
-        s.tool("add_breakpoint", address=hex(at + 4), temporary=True)
-        call("atoi", "s:1")
-        s.tool("poll_events", timeout_ms=2000)
-        s.tool("step_over")  # a taken branch, not a call
-        seen.append(hex((at & ~1) + 12) in s.tool("poll_events", timeout_ms=2000))
+    s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c)
+    seen.append("PAUSED" in call("atoi", "s:42"))
+    s.tool("poll_events", timeout_ms=2000)
+    s.tool("step_into")
+    seen.append(hex((at & ~1) + 2) in s.tool("poll_events", timeout_ms=2000))
+    s.tool("continue_execution")
+    seen.append("ret=0x2a" in s.drain())
+    s.tool("patch", address=hex(at), assembly="movs r0, #7")
+    s.tool("patch", address=hex(at + 2), assembly="bx lr")
+    seen.append("ret=0x7 " in call("atoi", "s:42"))
+    for i, x in enumerate(("movs r0, #1", "cmp r0, #5", f"blo #{hex((at & ~1) + 12)}", "nop", "nop", "bx lr", "nop", "bx lr")):
+        s.tool("patch", address=hex(at + 2 * i), assembly=x)
+    s.tool("add_breakpoint", address=hex(at + 4), temporary=True)
+    call("atoi", "s:1")
+    s.tool("poll_events", timeout_ms=2000)
+    s.tool("step_over")  # a taken branch, not a call
+    seen.append(hex((at & ~1) + 12) in s.tool("poll_events", timeout_ms=2000))
     return all(seen), f"arch/args/disassemble/listed as Thumb/wide value refused/break/step/resume/patch/step_over blo: {seen}"
 
 
@@ -605,8 +576,6 @@ def missing_args(s):
 
 def stop_then_use(s):
     """The first tool call after stop_execution must work, and a mnemonic stop in the next call must be reported."""
-    if s.dynarmic:
-        return True, "not applicable on Dynarmic"
     c = dict(module_name="libc.so")
     refused = unreported = 0
     start = time.time()
@@ -646,8 +615,6 @@ def double_resume(s):
 
 def step_leftover(s):
     """A step_over or step_out that is stopped half-way must not pause the next call, nor replace a breakpoint."""
-    if s.dynarmic:
-        return True, "not applicable on Dynarmic"
     c = dict(module_name="libc.so")
     atoi, strtol = s.sym("atoi"), hex(s.sym("strtol"))
     seen = []
@@ -672,7 +639,7 @@ def step_interrupted(s):
     c = dict(module_name="libc.so")
     strtol, atoi = s.sym("strtol"), s.sym("atoi")
     seen = []
-    for step, first in [("step_out", strtol)] + ([] if s.dynarmic else [("step_over", atoi + 16)]):  # bl strtol
+    for step, first in [("step_out", strtol), ("step_over", atoi + 16)]:  # bl strtol
         s.tool("add_breakpoint", address=hex(first), temporary=True)
         s.tool("add_breakpoint", address=hex(strtol + 4), temporary=True)
         s.tool("call_symbol", symbol_name="atoi", args=["s:42"], **c)
@@ -706,12 +673,11 @@ def stop_alloc(s):
             seen.append("Stopped" in r and "STOPPED" in end if command == "stop_execution" else "0x" in end and "STOPPED" not in end)
             seen.append("0x2a" in (s.atol() or ""))
     seen.append("1 active" in (s.tool("list_allocations") or ""))  # the block of the continued malloc
-    if not s.dynarmic:
-        s.tool("trace_code", **s.libc())
-        s.tool("allocate_memory", size=16)
-        s.tool("poll_events", timeout_ms=1000, max_events=10000)
-        s.atol()
-        seen.append("trace_code" in (s.tool("poll_events", timeout_ms=1000) or ""))
+    s.tool("trace_code", **s.libc())
+    s.tool("allocate_memory", size=16)
+    s.tool("poll_events", timeout_ms=1000, max_events=10000)
+    s.atol()
+    seen.append("trace_code" in (s.tool("poll_events", timeout_ms=1000) or ""))
     return all(seen), f"{seen}"
 
 
@@ -788,8 +754,6 @@ def threads(s):
         done = s.drain()
         seen.append("ret=0x0" in done and value() == "7" if tool[0] == "c" else "STOPPED" in done)
         seen.append("0x2a" in (s.atol() or ""))
-    if s.dynarmic:
-        return all(seen), f"created/listed/joined/ran, break+continue, break+stop: {seen}"
     # a thread that never ends
     start(f"b #{hex(body)}")
     with ThreadPoolExecutor(1) as pool:
@@ -895,9 +859,6 @@ def float_registers(s):
     get = lambda n: s.tool("get_register", name=n)
     put = lambda n, v: s.tool("set_register", name=n, value=v)
     arm32 = "r1=" in s.atol()
-    if arm32 and s.dynarmic:
-        r = [get("D0"), put("D0", "d:1")]
-        return all(x and "Dynarmic" in x for x in r), f"refused: {r[0]!r}"
     put("Q1", "0x3ff80000000000004004000000000000")
     seen = [get("Q1"), get("D2" if arm32 else "D1"), put("S3", "f:1.5"), get("S3"), put("D5", "d:-2.5"), get("d5")]
     want = ["3ff80000000000004004000000000000", "(2.5)", "0x3fc00000", "(1.5)", "0xc004000000000000", "(-2.5)"]
@@ -928,9 +889,6 @@ def jni_natives(s):
 def trace_file(s):
     c = dict(module_name="libc.so")
     start = lambda **k: s.tool("trace_to_file", **{**c, **k})
-    if s.dynarmic:
-        r = start()
-        return "Dynarmic" in (r or ""), f"refused: {r!r}"
     path = lambda text: re.search(r"Trace: ([^ ]+)", text)[1]
     def code(text): # addresses in the file
         with open(path(text)) as f:
@@ -1133,27 +1091,25 @@ def abandoned_call(s):
 
 
 def undefined_instruction(s):
-    """Dynarmic would abort the process on leaving such a stop."""
+    """The call ends with an error or can be stopped, and the server goes on. Dynarmic used to abort the process."""
     at = s.sym("getpid")
     s.tool("patch", address=hex(at), assembly="udf #0" if s.sym("atol") % 2 else "hlt #0")
-    r = s.tool("call_function", address=hex(at)) or ""
-    event = s.tool("poll_events", timeout_ms=1000) or ""
-    if not s.dynarmic and s.sym("atol") % 2:  # Unicorn reports this one as an error
-        return "Call FAILED" in r and "0x2a" in s.atol(), f"{r[:40]!r}"
-    seen = ["PAUSED" in r]
-    if s.dynarmic:
-        seen += ["restart the server" in x for x in (r, event)]
-        seen += ["restart the server" in (s.tool(t, 15) or "") for t in ("continue_execution", "step_out", "stop_execution", "reset_emulator")]
-        seen.append("PC = " in (s.tool("get_register", name="PC") or "") and s.p.poll() is None)
-    else:
-        seen.append("restart" not in r + event and "Stopped" in (s.tool("stop_execution", 15) or "") and "0x2a" in s.atol())
-    return all(seen), f"{seen}"
+    seen = []
+    for tool in ("continue_execution", "stop_execution"):
+        r = s.tool("call_function", address=hex(at)) or ""
+        if "PAUSED" in r:
+            if tool == "continue_execution" and not s.dynarmic:
+                tool = "stop_execution"  # Unicorn would run on into whatever follows
+            s.tool(tool, 15)
+            r = s.drain()
+        seen.append(("FAILED" in r or "STOPPED" in r) and "0x2a" in (s.atol() or ""))
+    null = s.tool("call_symbol", module_name="libc.so", symbol_name="strlen", args=["0x0"]) or ""
+    seen.append("FAILED" in null and "0x2a" in (s.atol() or "") and s.p.poll() is None)
+    return all(seen), f"ended twice, null read: {seen}"
 
 
 def trace_resume(s):
     """Changes while paused make unidbg visit an instruction twice. trace_code must record it once and break_on stop there once."""
-    if s.dynarmic:
-        return True, "not applicable on Dynarmic"
     f, arm = s.sym("getpid"), s.sym("atol") % 2
     start = f & ~1
     width = 2 if arm else 4
@@ -1205,7 +1161,7 @@ def value_types(s):
     bad = [("read_memory", dict(address=at, size=v)) for v in (4294967300, 1.9, "abc", "0x10", True, [1], "", 1e300)]
     bad += [("add_breakpoint", dict(address=at, temporary=v)) for v in ("yes", 1, [], "")]
     bad += [("search_memory", dict(pattern="00", max_results=0)), ("poll_events", dict(timeout_ms="abc")), ("read_memory", dict(address="xyz"))]
-    bad += [] if s.dynarmic else [("step_into", dict(count=0))]
+    bad += [("step_into", dict(count=0))]
     wrong = [f"{t}{a}" for t, a in bad if not re.search("must be|not a hex number", s.tool(t, **a) or "no reply")]
     good = [s.tool("read_memory", address=at, size=v) for v in (4, "4", 4.0, " 4 ")]
     ok = len(set(good)) == 1 and "must" not in good[0] and s.tool("read_memory", address=at, size=None) == s.tool("read_memory", address=at)
@@ -1229,8 +1185,6 @@ def odd_addresses(s):
 
 def trace_shutdown(s, kind="text"):
     """A server that is stopped during a traced call must leave everything recorded so far, in a complete file."""
-    if s.dynarmic:
-        return True, "not applicable on Dynarmic"
     start = lambda: re.search(r" to ([^ ]+\.(txt|ktr))", s.tool("trace_to_file", module_name="libc.so", format=kind))[1]
     lines = lambda path: re.findall(rb"\] (0x\w+): \"", open(path, "rb").read())
     whole = start()
@@ -1264,8 +1218,7 @@ def reset(s):
     seen = {}
     s.tool("allocate_memory", size=16)
     s.tool("patch", address=hex(s.sym("atoi")), assembly="movs r0, #7" if arm else "mov x0, #7")
-    if not s.dynarmic:
-        s.tool("trace_to_file", **c)
+    s.tool("trace_to_file", **c)
     unlock = s.sym("pthread_mutex_unlock")
     s.tool("add_breakpoint", address=hex(unlock))
     dup()
@@ -1325,8 +1278,6 @@ def load_other(s):
 
 def load_hangs(s):
     """A library whose JNI_OnLoad never returns can be stopped, and the emulator from before is still there."""
-    if s.dynarmic:
-        return True, "not applicable: Dynarmic cannot interrupt a loop"
     at, base = (int(x, 16) for x in (re.search(r"@ 0x(\w+)", s.tool("find_symbol", module_name="libjnidispatch.so", symbol_name="JNI_OnLoad"))[1],
                                     re.search(r"libjnidispatch\.so 0x(\w+)", s.tool("list_modules"))[1]))
     seen = []
@@ -1345,7 +1296,7 @@ def load_hangs(s):
                 seen.append(not f.done() and "Stopped" in (s.tool("stop_execution", 15) or "") and "STOPPED" in f.result() and
                             "Total: 1" in s.tool("list_breakpoints") and "0x2a" in s.atol())
             else:
-                seen.append(f.done() and "WARNING: loading was cut short" in f.result() and "0x2a" in s.atol())
+                seen.append(f.done() and "WARNING: " in f.result() and "0x2a" in s.atol())
     seen.append("loaded" in s.tool("load_library", 30, path=s.lib) and "0x2a" in s.atol())
     return all(seen), f"loop stopped/trap does not block/loads afterwards: {seen}"
 
@@ -1509,29 +1460,28 @@ def hooks(s):
     s.tool("stop_execution")
     s.drain()
     seen["stopped"] = [t.split(" from ")[1].endswith("(did not return)") for t in list(hook_calls(s).values())[-2:]] == [True, True]
-    if not s.dynarmic:
-        n = len(hook_calls(s))
-        # a step that ends on a hook stops there, and calls are logged once whatever is stepped
-        s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c)
-        call("atoi", "s:48")
-        s.tool("poll_events", timeout_ms=1000)
-        where = []
-        for tool, args in (("step_until_mnemonic", dict(mnemonic="b.w" if arm else "bl")), ("step_into", {}), ("step_into", {}), ("next_block", {})):
-            s.tool(tool, **args)
-            hit = re.search(r'breakpoint_hit","pc":"0x(\w+)', s.tool("poll_events", timeout_ms=3000) or "")
-            where.append(int(hit[1], 16) if hit else None)
-        s.tool("continue_execution")
-        s.drain()
-        s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c)
-        call("atoi", "s:49")
-        s.tool("poll_events", timeout_ms=1000)
-        for _ in range(2):  # one of these blocks begins at the hook
-            s.tool("next_block")
-            s.tool("poll_events", timeout_ms=3000)
-        s.tool("continue_execution")
-        s.drain()
-        names = [t.split("(")[0] + t.split(" = ")[-1] for t in list(hook_calls(s).values())[n:]]
-        seen["steps"] = None not in where and len(set(where)) == 4 and names == ["atoi48", "strtol48", "atoi49", "strtol49"]
+    n = len(hook_calls(s))
+    # a step that ends on a hook stops there, and calls are logged once whatever is stepped
+    s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c)
+    call("atoi", "s:48")
+    s.tool("poll_events", timeout_ms=1000)
+    where = []
+    for tool, args in (("step_until_mnemonic", dict(mnemonic="b.w" if arm else "bl")), ("step_into", {}), ("step_into", {}), ("step_into", {}) if s.dynarmic else ("next_block", {})):
+        s.tool(tool, **args)
+        hit = re.search(r'breakpoint_hit","pc":"0x(\w+)', s.tool("poll_events", timeout_ms=3000) or "")
+        where.append(int(hit[1], 16) if hit else None)
+    s.tool("continue_execution")
+    s.drain()
+    s.tool("add_breakpoint_by_symbol", symbol_name="atoi", temporary=True, **c)
+    call("atoi", "s:49")
+    s.tool("poll_events", timeout_ms=1000)
+    for _ in range(2):  # one of these blocks begins at the hook
+        s.tool("step_into" if s.dynarmic else "next_block")
+        s.tool("poll_events", timeout_ms=3000)
+    s.tool("continue_execution")
+    s.drain()
+    names = [t.split("(")[0] + t.split(" = ")[-1] for t in list(hook_calls(s).values())[n:]]
+    seen["steps"] = None not in where and len(set(where)) == 4 and names == ["atoi48", "strtol48", "atoi49", "strtol49"]
     # types: 64-bit, floating point, on the stack, output buffers
     hook("strtoll", ["str", "ptr", "int"], "int64")
     call("strtoll", "s:-5000000000", "null", "a")

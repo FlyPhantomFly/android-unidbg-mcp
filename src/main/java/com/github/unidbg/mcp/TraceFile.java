@@ -47,13 +47,11 @@ final class TraceFile implements CodeHook {
     private long count;
     private boolean limited;
     private String error;
-    private final Visits visits;
 
     /** Records [begin, end]. For ktr, that must be the executable part of the module. */
     TraceFile(Emulator<?> emulator, long begin, long end, Module ktrModule, long limit) throws IOException {
         this.emulator = emulator;
         this.limit = limit;
-        visits = new Visits(emulator);
         file = MemoryFile.create("unidbg-trace-", ktrModule == null ? ".txt" : ".ktr").toFile();
         try {
             if (ktrModule == null) {
@@ -78,7 +76,7 @@ final class TraceFile implements CodeHook {
 
     @Override
     public synchronized void hook(Backend backend, long address, int size, Object user) {
-        if (visits.isRepeat(address) || error != null) {
+        if (error != null) {
             return;
         }
         if (count >= limit) {
@@ -93,43 +91,6 @@ final class TraceFile implements CodeHook {
         }
         count++;
         hits.computeIfAbsent(address, key -> new Hit(size)).count++;
-    }
-
-    void revisit(long address) {
-        visits.revisit(address);
-    }
-
-    /** Tells the second visit of an instruction from the first, when resuming visits the one we are paused at again. */
-    static final class Visits {
-        private long last = -1;
-        private long revisited = -1;
-        /** A trace that starts during a pause does not see the first visit of the instruction we are paused at. */
-        private boolean startedPaused;
-
-        Visits(Emulator<?> emulator) {
-            startedPaused = emulator.isRunning();
-        }
-
-        /** The instruction we are paused at will be visited again. Its first visit may still follow, as the breakpoint's hook can come first. */
-        void revisit(long address) {
-            revisited = address;
-        }
-
-        /** To be asked at every visit. */
-        boolean isRepeat(long address) {
-            boolean repeat = address == revisited && address == last;
-            if (repeat || address != revisited || startedPaused) {
-                revisited = -1;
-            }
-            startedPaused = false;
-            last = address;
-            return repeat;
-        }
-
-        /** Whether we were paused at this instruction just now. Ask before isRepeat. */
-        boolean wasPausedAt(long address) {
-            return address == revisited;
-        }
     }
 
     /** The server ends during the call, on another thread: complete the file as it is. Leaves the emulator alone. */
