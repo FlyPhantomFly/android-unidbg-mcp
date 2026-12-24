@@ -493,7 +493,7 @@ public class McpTools {
             return errorResult("Emulator is not in debug idle state. Tools can only be called when emulator is stopped at a breakpoint.");
         }
         Callable<JSONObject> body = () -> server.getTools().dispatchTool(name, args); // another emulator may have taken over by then
-        return CALL_TOOLS.contains(name) ? server.runCall(body) : server.runOnDebuggerThread(body);
+        return CALL_TOOLS.contains(name) || isCustomTool(name) ? server.runCall(body) : server.runOnDebuggerThread(body);
     }
 
     /** LOCAL UB-07: resume/step commands sent while nothing is paused would sit in the queue. */
@@ -602,15 +602,6 @@ public class McpTools {
     private JSONObject stoppedResult() {
         return textResult("STOPPED by stop_execution at 0x" + Long.toHexString(readPc()) + ". There is no return value. " +
                 "A lock that the code held, such as malloc's, stays locked until reset_emulator, or restore_snapshot if the snapshot is from before.");
-    }
-
-    JSONObject describeStop() {
-        long pc = readPc();
-        JSONObject event = new JSONObject(true);
-        event.put("event", "breakpoint_hit");
-        event.put("pc", "0x" + Long.toHexString(pc));
-        putModuleInfo(event, emulator, pc);
-        return event;
     }
 
     /** LOCAL UB-31: whether Dynarmic's native code will abort once this callback returns, as it does after all but a breakpoint. */
@@ -821,8 +812,8 @@ public class McpTools {
         return true;
     }
 
-    /** Resume with the debugger command that prepare returns. It runs on the debugger thread, once it is sure that we are paused. */
-    private JSONObject resume(String message, Callable<String> prepare) {
+    /** Resume in the way that prepare returns, or up to the next breakpoint for null. It runs on the debugger thread, once it is sure that we are paused. */
+    private JSONObject resume(String message, Callable<Consumer<DebuggerLoop>> prepare) {
         int stop = server.getStopCount();
         if (!isPaused()) return nothingPaused();
         if (server.isStuck()) return errorResult(McpServer.STUCK);
@@ -830,9 +821,9 @@ public class McpTools {
             // The call may have ended meanwhile, or another client resumed it, perhaps up to the next stop.
             if (!isPaused() || server.getStopCount() != stop) return nothingPaused();
             removeStepBreakPoints(); // of a step that another stop interrupted: the new command replaces it
-            String command = prepare.call();
-            stepping = !"c".equals(command);
-            server.resume(command);
+            Consumer<DebuggerLoop> step = prepare.call();
+            stepping = step != null;
+            server.resume(step != null ? step : loop -> {});
             return textResult(message);
         });
     }
@@ -897,10 +888,11 @@ public class McpTools {
         if ("poll_events".equals(name)) return true;
         if ("read_hook_log".equals(name)) return true;
         if ("check_connection".equals(name)) return true;
-        for (CustomTool ct : customTools) {
-            if (ct.name.equals(name)) return true;
-        }
         return false;
+    }
+
+    private boolean isCustomTool(String name) {
+        return customTools.stream().anyMatch(tool -> tool.name.equals(name));
     }
 
     private JSONObject dispatchTool(String name, JSONObject args) {
@@ -1829,7 +1821,7 @@ public class McpTools {
     private JSONObject continueExecution() {
         return resume("Resumed.", () -> {
             prepareResume();
-            return "c";
+            return null;
         });
     }
 
@@ -1845,12 +1837,12 @@ public class McpTools {
             Instruction insn = emulator.disassemble(pc, emulator.getBackend().mem_read(pc, 4), thumb, 1)[0];
             String mnemonic = insn.getMnemonic();
             if (!CALL_MNEMONIC.matcher(mnemonic).matches()) {
-                return stepCommand(1);
+                return stepInstructions(1);
             }
             long next = pc + insn.getSize();
             addStepBreakPoint(thumb ? next | 1 : next, readSp());
             prepareResume();
-            return "c";
+            return null;
         });
     }
 
@@ -1862,18 +1854,19 @@ public class McpTools {
         if (isDynarmic()) return noSingleStep();
         int count = args.containsKey("count") ? args.getIntValue("count") : 1;
         if (count < 1) return errorResult("count must be at least 1.");
-        return resume("Stepping " + count + " insn.", () -> stepCommand(count));
+        return resume("Stepping " + count + " insn.", () -> stepInstructions(count));
     }
 
-    private String stepCommand(int count) {
-        return "s" + (prepareResume() ? count + 1 : count);
+    private Consumer<DebuggerLoop> stepInstructions(int count) {
+        int steps = prepareResume() ? count + 1 : count;
+        return loop -> loop.stepInto(steps);
     }
 
     private JSONObject stepOut() {
         return resume("Resumed, will break when the current function returns. If the call itself is the current function, it runs to its end.", () -> {
             breakAtReturn();
             prepareResume();
-            return "c";
+            return null;
         });
     }
 
@@ -1917,7 +1910,7 @@ public class McpTools {
         return resume("Resuming, break at next block.", () -> {
             leaveBlockOnResume = false; // re-entering here would count as the next block
             prepareResume();
-            return "nb";
+            return DebuggerLoop::stepToNextBlock;
         });
     }
 
@@ -1933,7 +1926,7 @@ public class McpTools {
         }
         return resume("Resuming, break on '" + mnemonic + "'.", () -> {
             prepareResume();
-            return "s" + mnemonic;
+            return loop -> loop.stepUntilMnemonic(mnemonic);
         });
     }
 
@@ -2543,7 +2536,11 @@ public class McpTools {
     }
 
     private JSONObject doCallFunction(long address, JSONObject args) {
-        JSONObject result = runFunction(address, args);
+        return withSummaries(runFunction(address, args));
+    }
+
+    /** Adds what trace_to_file and the hooks recorded during the call. */
+    private JSONObject withSummaries(JSONObject result) {
         if (traceFileSummary != null) {
             JSONObject text = result.getJSONArray("content").getJSONObject(0);
             text.put("text", text.getString("text").trim() + '\n' + traceFileSummary);
@@ -2595,13 +2592,16 @@ public class McpTools {
 
         try {
             calling = true;
+            server.takeEmulateFailure();
             Number result = Module.emulateFunction(emulator, address, funcArgs);
             if (server.isStopRequested()) {
                 return stoppedResult();
             }
             if (result instanceof Integer) { // LOCAL UB-16: registers are read as Long; the int -1 means that emulation failed
+                RuntimeException failure = server.takeEmulateFailure();
                 return errorResult("Call FAILED: the emulated code raised an exception at 0x" + Long.toHexString(readPc()) +
-                        ", for example a bad memory access or an unimplemented JNI function. The server log has the details.");
+                        ", for example a bad memory access or an unimplemented JNI function. " + (failure == null ? "" : exMsg(failure) + ". ") +
+                        "The server log has the details.");
             }
             hooks.callEnded(true);
             if (returnType != null) {
@@ -2921,16 +2921,26 @@ public class McpTools {
     }
 
     private JSONObject executeCustomTool(CustomTool tool, JSONObject args) {
-        StringBuilder cmd = new StringBuilder("run ");
-        cmd.append(tool.name);
-        for (String pn : tool.paramNames) {
-            String val = args.getString(pn);
-            if (val != null) {
-                cmd.append(' ').append(val);
-            }
+        if (emulator.isRunning()) {
+            return errorResult("Cannot run a custom tool while a call is paused.");
         }
-        server.injectCommand(cmd.toString());
-        return textResult("Emulation started: " + tool.name);
+        String[] toolArgs = new String[tool.paramNames.length + 1]; // null for one that is missing
+        toolArgs[0] = tool.name;
+        for (int i = 0; i < tool.paramNames.length; i++) {
+            toolArgs[i + 1] = args.getString(tool.paramNames[i]);
+        }
+        JSONObject result;
+        try {
+            calling = true;
+            server.runCustomTool(toolArgs);
+            result = server.isStopRequested() ? stoppedResult() : textResult(tool.name + " completed.");
+        } catch (Exception e) {
+            result = server.isStopRequested() ? stoppedResult() : errorResult(tool.name + " FAILED: " + e);
+        } finally {
+            stopTraces();
+            callEnded();
+        }
+        return withSummaries(result);
     }
 
     private static final int MAX_EXPORT_LINES = 200;

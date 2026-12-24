@@ -12,8 +12,6 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.PipedInputStream;
-import java.io.PipedOutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -54,8 +52,6 @@ public class McpServer {
     private final Map<String, McpSession> sessions = new ConcurrentHashMap<>();
     private HttpServer httpServer;
     private ExecutorService executor;
-    private PipedOutputStream commandPipe;
-    private InputStream originalIn;
     private volatile boolean debugIdle;
     private final BlockingQueue<JSONObject> eventQueue = new LinkedBlockingQueue<>();
 
@@ -74,12 +70,6 @@ public class McpServer {
     }
 
     public void start() throws IOException {
-        commandPipe = new PipedOutputStream();
-        InputStream commandIn = new PipedInputStream(commandPipe, 65536);
-
-        originalIn = System.in;
-        System.setIn(new MergedInputStream(originalIn, commandIn));
-
         ThreadFactory daemonFactory = r -> {
             Thread t = new Thread(r);
             t.setDaemon(true);
@@ -107,28 +97,6 @@ public class McpServer {
         if (executor != null) {
             executor.shutdownNow();
             executor = null;
-        }
-        if (commandPipe != null) {
-            try {
-                commandPipe.close();
-            } catch (IOException ignored) {
-            }
-            commandPipe = null;
-        }
-        if (originalIn != null) {
-            System.setIn(originalIn);
-            originalIn = null;
-        }
-    }
-
-    public void injectCommand(String command) {
-        if (commandPipe != null) {
-            try {
-                commandPipe.write((command + "\n").getBytes(StandardCharsets.UTF_8));
-                commandPipe.flush();
-            } catch (IOException e) {
-                log.warn("Failed to inject command: {}", command, e);
-            }
         }
     }
 
@@ -208,7 +176,6 @@ public class McpServer {
 
     private JSONObject runOnDebuggerThread(Operation operation) {
         operations.add(operation);
-        wakeDebugger();
         try {
             return operation.reply.get(OPERATION_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
@@ -239,85 +206,116 @@ public class McpServer {
         return stopCount;
     }
 
-    private final Object commandLock = new Object();
-    private long wakeUpsSent;
-    private long wakeUpsHandled; // debugger thread only
-    // LOCAL UB-09: step_until_mnemonic stops without any event. If the wake-up sent after a resume finds
-    // emulation stopped and nothing reported it, report it here.
-    private boolean reportSilentStop; // debugger thread only
-    private long silentStopAfter;
+    private DebuggerLoop debuggerLoop; // debugger thread only: the innermost one
+    private Consumer<DebuggerLoop> resumption; // debugger thread only
 
     /**
      * Resume emulation. Call it from an operation, while paused: tools are refused from here on, until the
      * next stop or call_completed, so no other client can resume the same stop again.
+     * @param how what to set up for the next stop
      */
-    void resume(String command) {
+    void resume(Consumer<DebuggerLoop> how) {
         debugIdle = false;
-        synchronized (commandLock) { // wake-ups sent before the command are still read by the current stop
-            reportSilentStop = true;
-            silentStopAfter = wakeUpsSent;
-            injectCommand(command);
-            wakeDebugger();
-        }
+        resumption = how;
     }
 
-    private void wakeDebugger() {
-        synchronized (commandLock) {
-            wakeUpsSent++;
-            injectCommand("_mcp");
-        }
-    }
-
-    private void reportSilentStop() {
-        wakeUpsHandled++;
-        if (!mcpTools.isRunning()) {
-            debugIdle = true; // LOCAL UB-07: a resume that arrived after the call had ended left this false
-        }
-        if (!reportSilentStop || wakeUpsHandled <= silentStopAfter) {
-            return;
-        }
-        reportSilentStop = false;
-        if (!debugIdle && mcpTools.isRunning()) {
-            queueEvent(mcpTools.describeStop());
-        }
-    }
-
-    /** Runs every queued operation. Re-entered from the debugger loop while an operation is paused. */
-    public void executePendingOperation() {
-        reportSilentStop();
+    /**
+     * Runs the queued operations, waiting for the first at most the timeout. The debugger's loop calls this again and again, also while
+     * an operation is paused. Returns true to leave the loop, which resumes emulation.
+     */
+    public boolean serve(DebuggerLoop loop, long timeout, TimeUnit unit) throws InterruptedException {
         if (afterSwitch != null) {
             Runnable finish = afterSwitch;
             afterSwitch = null;
             finish.run();
         }
-        Operation operation;
-        while ((operation = operations.poll()) != null) {
-            Operation outer = activeOperation;
-            synchronized (operation) {
-                operation.started = true;
-            }
-            activeOperation = operation;
-            if (outer == null) {
-                outermostOperation = operation;
-            }
-            JSONObject result;
-            try {
-                result = operation.body.call();
-            } catch (Throwable t) { // LOCAL UB-01: an Error must not leave the caller waiting
-                result = McpTools.errorResult("Operation failed: " + (t instanceof IllegalArgumentException && t.getMessage() != null ? t.getMessage() : t));
-            } finally {
-                activeOperation = outer;
-            }
-            if (switched) { // answer from the loop of the new debugger, which is the first to be ready for the next request
-                switched = false;
-                Operation reset = operation;
-                JSONObject reply = result;
-                afterSwitch = () -> finish(reset, outer, reply);
-                wakeDebugger();
-                throw new TargetSwitched();
-            }
-            finish(operation, outer, result);
+        Operation operation = operations.poll(timeout, unit);
+        while (operation != null) {
+            run(operation, loop);
+            operation = operations.poll();
         }
+        Consumer<DebuggerLoop> how = resumption;
+        if (how == null) {
+            return false;
+        }
+        resumption = null;
+        how.accept(loop);
+        return true;
+    }
+
+    private void run(Operation operation, DebuggerLoop loop) {
+        Operation outer = activeOperation;
+        DebuggerLoop outerLoop = debuggerLoop;
+        synchronized (operation) {
+            operation.started = true;
+        }
+        activeOperation = operation;
+        debuggerLoop = loop;
+        if (outer == null) {
+            outermostOperation = operation;
+        }
+        JSONObject result;
+        try {
+            result = operation.body.call();
+        } catch (Throwable t) { // LOCAL UB-01: an Error must not leave the caller waiting
+            result = McpTools.errorResult("Operation failed: " + (t instanceof IllegalArgumentException && t.getMessage() != null ? t.getMessage() : t));
+        } finally {
+            activeOperation = outer;
+            debuggerLoop = outerLoop;
+        }
+        if (switched) { // answer from the loop of the new debugger, which is the first to be ready for the next request
+            switched = false;
+            JSONObject reply = result;
+            afterSwitch = () -> finish(operation, outer, reply);
+            throw new TargetSwitched();
+        }
+        finish(operation, outer, result);
+    }
+
+    /** Runs a custom tool: its name, then its arguments. Call it from an operation. */
+    void runCustomTool(String[] args) throws Exception {
+        debuggerLoop.runTool(args);
+    }
+
+    /** The debugger's loop takes commands from now on. */
+    public void loopEntered() {
+        debugIdle = true;
+    }
+
+    /** The debugger's loop ended, which resumes emulation. */
+    public void loopExited() {
+        debugIdle = false;
+    }
+
+    /** Tools that come in while a call runs wait for its end or for its next stop, so there is nothing to do. */
+    public void executionStarted() {
+    }
+
+    /** Called at every stop. Traces last for the whole call here, see {@link McpTools}. */
+    public void stopTraces() {
+    }
+
+    private volatile RuntimeException emulateFailure;
+
+    /** Emulation ended with an exception, for which a call returns -1. */
+    public void emulateFailed(RuntimeException e) {
+        emulateFailure = e;
+    }
+
+    RuntimeException takeEmulateFailure() {
+        RuntimeException failure = emulateFailure;
+        emulateFailure = null;
+        return failure;
+    }
+
+    /** A stop at a breakpoint or a step, or the end of a run that the console started. */
+    public void publishStop(JSONObject event, boolean pause) {
+        publishEvent(event);
+    }
+
+    public void publishEvent(JSONObject event) {
+        queueEvent(event);
+        broadcastNotification(event);
     }
 
     private void finish(Operation operation, Operation outer, JSONObject result) {
@@ -454,12 +452,11 @@ public class McpServer {
                 return McpTools.errorResult("");
             }
             if (debugIdle) { // otherwise it has already been resumed
-                resume("stop");
+                resume(loop -> mcpTools.stopEmulation());
             }
             return McpTools.textResult("");
         });
         operations.add(stop);
-        wakeDebugger();
         try {
             return !stop.reply.get(100, TimeUnit.MILLISECONDS).containsKey("isError");
         } catch (TimeoutException e) {
@@ -630,7 +627,7 @@ public class McpServer {
         }
     }
 
-    public void broadcastNotification(String event, JSONObject data) {
+    public void broadcastNotification(JSONObject data) {
         JSONObject notification = new JSONObject();
         notification.put("jsonrpc", "2.0");
         notification.put("method", "notifications/message");
@@ -638,7 +635,6 @@ public class McpServer {
         JSONObject params = new JSONObject();
         params.put("level", "info");
         params.put("logger", "unidbg");
-        data.put("event", event);
         params.put("data", data.toJSONString());
         notification.put("params", params);
 
@@ -991,10 +987,6 @@ public class McpServer {
     /** LOCAL EXTENSION, see {@link McpTools#addHostTool}. */
     public void addHostTool(String name, String description, Map<String, String> params, Function<JSONObject, String> body) {
         mcpTools.addHostTool(name, description, params, body);
-    }
-
-    public void setDebugIdle(boolean idle) {
-        this.debugIdle = idle;
     }
 
     public boolean isDebugIdle() {

@@ -126,6 +126,32 @@ def breakpoint_twice(s):
     return all(seen), f"stops/continues/gone after one removal, temporary and not: {seen}"
 
 
+def busy_pauses(s):
+    """Other clients read registers and resume all the time: every call still gives its own result, and no request is lost."""
+    s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="atol")
+    end, wrong, calls = time.time() + 5, [], 0
+
+    def repeat(*tool, **args):
+        n = 0
+        while time.time() < end:
+            if s.tool(*tool, 20, **args) is None:
+                wrong.append(tool)
+            n += 1
+        return n
+
+    with ThreadPoolExecutor(4) as pool:
+        others = [pool.submit(repeat, "get_register", name="x0") for _ in range(2)] + [pool.submit(repeat, "continue_execution") for _ in range(2)]
+        while time.time() < end - 1:
+            calls += 1
+            r = s.tool("call_symbol", 20, module_name="libc.so", symbol_name="atol", args=[f"s:{calls}"]) or ""
+            if "PAUSED" in r:
+                r = s.drain()
+            if f"({calls})" not in r:
+                wrong.append((calls, r[-200:]))
+        others = [f.result() for f in others]
+    return calls > 5 and not wrong, f"{calls} calls, others made {sum(others)} requests, wrong: {wrong[:3]}"
+
+
 def patch_breakpoint(s):
     """A patch at a breakpoint must keep both, also after the breakpoint is removed, and while paused there."""
     at = s.sym("atol")
@@ -1677,7 +1703,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=8)
     a = ap.parse_args()
     a.jar, a.lib = os.path.abspath(a.jar), os.path.abspath(a.lib)
-    cases = [catalog, call, loopback_only, web_origin, assemble_address, step_out_late, slow_tool, memory_edges, odd_values, unknown_params, call_data, patch_after_run, breakpoint_twice, patch_breakpoint,
+    cases = [catalog, call, loopback_only, web_origin, assemble_address, step_out_late, slow_tool, memory_edges, odd_values, unknown_params, call_data, patch_after_run, breakpoint_twice, patch_breakpoint, busy_pauses,
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
              wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
