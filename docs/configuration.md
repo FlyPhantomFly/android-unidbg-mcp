@@ -46,12 +46,16 @@ and prints the reason.
 
 ## Connecting a client
 
-The address is `http://127.0.0.1:9239/sse`, with your own port if you changed it.
+The address is `http://127.0.0.1:9239/mcp`, with your own port if you changed it.
+It speaks Streamable HTTP, in the protocol versions 2024-11-05 to 2025-11-25.
+
+Before 1.10.0 the address ended in `/sse`. That one still works, both for existing
+settings and for clients that only know the older HTTP+SSE transport.
 
 **Claude Code** connects directly:
 
 ```bash
-claude mcp add --transport http unidbg http://127.0.0.1:9239/sse
+claude mcp add --transport http unidbg http://127.0.0.1:9239/mcp
 ```
 
 **OpenCode** uses `mcp-remote`, a small bridge that needs Node.js. Add this to the
@@ -60,7 +64,7 @@ claude mcp add --transport http unidbg http://127.0.0.1:9239/sse
 ```json
 "unidbg": {
   "type": "local",
-  "command": ["npx", "-y", "mcp-remote", "http://127.0.0.1:9239/sse"],
+  "command": ["npx", "-y", "mcp-remote", "http://127.0.0.1:9239/mcp"],
   "enabled": true,
   "timeout": 60000
 }

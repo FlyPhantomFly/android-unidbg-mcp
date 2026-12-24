@@ -5,7 +5,7 @@ piece of Android code running on your computer. You don't need it to get started
 but it helps when something pauses, times out or gives a result you didn't
 expect.
 
-It describes version 1.9.0. To install the server, see
+It describes version 1.10.0. To install the server, see
 [Getting started](getting-started.md). For a list of every tool, see
 [Tools](tools.md).
 

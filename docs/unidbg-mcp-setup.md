@@ -9,8 +9,8 @@ Each server is called a **slot**. A slot has a number, a port and a library:
 
 ```
 your MCP client
-   |-- http://127.0.0.1:9239/sse --> slot 1 --> libfoo.so
-   |-- http://127.0.0.1:9240/sse --> slot 2 --> libbar.so
+   |-- http://127.0.0.1:9239/mcp --> slot 1 --> libfoo.so
+   |-- http://127.0.0.1:9240/mcp --> slot 2 --> libbar.so
 ```
 
 Slots are independent. Restarting one does not affect the others.
@@ -84,7 +84,7 @@ After a few seconds, the log should contain these two lines:
 
 ```
 [McpServer] loaded /home/you/targets/libfoo.so at 0x12000000 (size 0x17c000)
-[McpServer] listening on http://localhost:9239/sse
+[McpServer] listening on http://localhost:9239/mcp
 ```
 
 The slot now starts when you log in and stops when you log out. To start it at
@@ -99,7 +99,7 @@ loginctl enable-linger $USER
 For Claude Code:
 
 ```bash
-claude mcp add --transport http unidbg http://127.0.0.1:9239/sse
+claude mcp add --transport http unidbg http://127.0.0.1:9239/mcp
 ```
 
 For OpenCode and clients that only support stdio servers, see
@@ -120,7 +120,7 @@ Start it, and add it to your client under its own name:
 
 ```bash
 systemctl --user enable --now unidbg-mcp@2.service
-claude mcp add --transport http unidbg-2 http://127.0.0.1:9240/sse
+claude mcp add --transport http unidbg-2 http://127.0.0.1:9240/mcp
 ```
 
 ## Everyday commands

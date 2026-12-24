@@ -345,7 +345,7 @@ public class McpServer {
             try { server.stop(); } catch (Throwable ignored) {}
         }));
 
-        System.out.println("[McpServer] listening on http://localhost:" + port + "/sse");
+        System.out.println("[McpServer] listening on http://localhost:" + port + "/mcp");
         System.out.println("[McpServer] press Ctrl+C to stop");
 
         // --- Service tool calls forever from the debugger's command loop ---

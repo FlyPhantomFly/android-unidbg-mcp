@@ -18,6 +18,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -79,6 +80,7 @@ public class McpServer {
         executor = Executors.newCachedThreadPool(daemonFactory);
         httpServer = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 0) /* LOCAL UB-05 */;
         httpServer.setExecutor(executor);
+        httpServer.createContext("/mcp", this::handleMcp);
         httpServer.createContext("/sse", this::handleSse);
         httpServer.createContext("/message", this::handleMessage);
         httpServer.start();
@@ -646,29 +648,50 @@ public class McpServer {
         }
     }
 
+    /** Streamable HTTP: POST takes a message, GET opens a stream of notifications. */
+    private void handleMcp(HttpExchange exchange) throws IOException {
+        handleEndpoint(exchange, false);
+    }
+
+    /** The older HTTP+SSE transport: GET opens a session, whose messages go to /message. A POST is taken as Streamable HTTP. */
     private void handleSse(HttpExchange exchange) throws IOException {
+        handleEndpoint(exchange, true);
+    }
+
+    private void handleEndpoint(HttpExchange exchange, boolean withSession) throws IOException {
         String method = exchange.getRequestMethod();
-        log.debug("[MCP] /sse {} from {} headers={}", method, exchange.getRemoteAddress(),
+        log.debug("[MCP] {} {} from {} headers={}", exchange.getRequestURI().getPath(), method, exchange.getRemoteAddress(),
                 exchange.getRequestHeaders().entrySet());
         if (rejectNonLocal(exchange)) {
             return;
         }
+        String version = exchange.getRequestHeaders().getFirst("MCP-Protocol-Version");
+        if (version != null && !PROTOCOL_VERSIONS.contains(version)) { // also tells clients of a later protocol to fall back to initialize
+            sendErrorResponse(exchange, 400, "Unsupported MCP-Protocol-Version. Supported: " + String.join(", ", PROTOCOL_VERSIONS));
+            return;
+        }
         if ("POST".equals(method)) {
             handleStreamableHttp(exchange);
-            return;
-        }
-        if (!"GET".equals(method)) {
-            log.debug("[MCP] /sse rejected method: {}", method);
+        } else if ("GET".equals(method)) {
+            streamSession(exchange, withSession);
+        } else {
+            exchange.getResponseHeaders().set("Allow", "GET, POST");
             sendErrorResponse(exchange, 405, "Method Not Allowed");
-            return;
         }
+    }
 
+    /** Holds a stream open until the client leaves. */
+    private void streamSession(HttpExchange exchange, boolean withEndpoint) throws IOException {
         McpSession session = new McpSession();
         sessions.put(session.getSessionId(), session);
         log.debug("[MCP] SSE session created: {}", session.getSessionId());
 
         session.attachSseStream(exchange);
-        session.sendEndpointEvent(""); // LOCAL UB-05: relative, so it matches whichever loopback name the client used
+        if (withEndpoint) {
+            session.sendEndpointEvent(""); // LOCAL UB-05: relative, so it matches whichever loopback name the client used
+        } else {
+            session.sendKeepAlive(); // the response headers only leave with the first data
+        }
 
         while (!session.isClosed()) {
             try {
@@ -682,52 +705,67 @@ public class McpServer {
         sessions.remove(session.getSessionId());
     }
 
+    /** Takes one message or, as protocol 2025-03-26 wants, a batch of them. */
     private void handleStreamableHttp(HttpExchange exchange) throws IOException {
+        String path = exchange.getRequestURI().getPath();
         String body = IOUtils.toString(exchange.getRequestBody(), StandardCharsets.UTF_8);
-        log.debug("[MCP] /sse POST body: {}", body);
-        JSONObject request;
+        log.debug("[MCP] {} POST body: {}", path, body);
+        Object parsed;
         try {
-            request = JSON.parseObject(body);
+            parsed = JSON.parse(body);
         } catch (Exception e) {
-            log.warn("[MCP] Invalid JSON in /sse POST: {}", e.getMessage());
+            log.warn("[MCP] Invalid JSON in {} POST: {}", path, e.getMessage());
             sendErrorResponse(exchange, 400, "Invalid JSON: " + e.getMessage());
             return;
         }
-        if (request == null) {
-            sendErrorResponse(exchange, 400, "Empty JSON body");
+        boolean batch = parsed instanceof JSONArray;
+        List<?> messages = batch ? (JSONArray) parsed : Collections.singletonList(parsed);
+        if (messages.isEmpty() || !messages.stream().allMatch(message -> message instanceof JSONObject)) {
+            sendErrorResponse(exchange, 400, "The body must be a JSON-RPC message, or an array of them");
             return;
         }
 
-        String rpcMethod = request.getString("method");
-        Object id = request.get("id");
-
-        if (rpcMethod != null && rpcMethod.startsWith("notifications/")) {
-            log.debug("[MCP] notification: {}", rpcMethod);
-            if ("notifications/cancelled".equals(rpcMethod)) {
+        List<JSONObject> requests = new ArrayList<>();
+        for (Object message : messages) {
+            JSONObject request = (JSONObject) message;
+            String method = request.getString("method");
+            if (method == null && (request.containsKey("result") || request.containsKey("error"))) {
+                continue; // a response, but we never ask anything
+            }
+            if (method == null || !method.startsWith("notifications/")) {
+                requests.add(request);
+                continue;
+            }
+            log.debug("[MCP] notification: {}", method);
+            if ("notifications/cancelled".equals(method)) {
                 cancelRequest(request.get("params"), null);
             }
+        }
+        if (requests.isEmpty()) {
             exchange.sendResponseHeaders(202, -1);
             exchange.close();
             return;
         }
 
         boolean[] started = new boolean[1];
-        Caller caller = new Caller(null) {
-            @Override
-            void probe() throws IOException {
-                if (!started[0]) {
-                    started[0] = true;
-                    exchange.getResponseHeaders().set("Content-Type", "application/json");
-                    exchange.sendResponseHeaders(200, 0);
+        JSONArray responses = new JSONArray();
+        for (JSONObject request : requests) {
+            responses.add(buildJsonRpcResponse(request.get("id"), request.getString("method"), request.get("params"), new Caller(null) {
+                @Override
+                void probe() throws IOException {
+                    if (!started[0]) {
+                        started[0] = true;
+                        exchange.getResponseHeaders().set("Content-Type", "application/json");
+                        exchange.sendResponseHeaders(200, 0);
+                    }
+                    exchange.getResponseBody().write(' '); // allowed before the JSON text
+                    exchange.getResponseBody().flush();
                 }
-                exchange.getResponseBody().write(' '); // allowed before the JSON object
-                exchange.getResponseBody().flush();
-            }
-        };
-        JSONObject response = buildJsonRpcResponse(id, rpcMethod, request.get("params"), caller);
+            }));
+        }
 
-        byte[] responseBytes = response.toJSONString().getBytes(StandardCharsets.UTF_8);
-        log.debug("[MCP] /sse POST response ({}): {} bytes", rpcMethod, responseBytes.length);
+        byte[] responseBytes = (batch ? responses.toJSONString() : responses.getJSONObject(0).toJSONString()).getBytes(StandardCharsets.UTF_8);
+        log.debug("[MCP] {} POST response: {} bytes", path, responseBytes.length);
         if (!started[0]) {
             exchange.getResponseHeaders().set("Content-Type", "application/json");
             exchange.sendResponseHeaders(200, responseBytes.length);
@@ -846,7 +884,7 @@ public class McpServer {
 
     private JSONObject dispatch(String method, JSONObject params, McpSession session) {
         if ("initialize".equals(method)) {
-            return handleInitialize();
+            return handleInitialize(params);
         }
         if ("tools/list".equals(method)) {
             return handleToolsList();
@@ -877,7 +915,10 @@ public class McpServer {
         return new JSONObject();
     }
 
-    private JSONObject handleInitialize() {
+    /** Those that start with initialize, oldest first. */
+    private static final List<String> PROTOCOL_VERSIONS = Arrays.asList("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25");
+
+    private JSONObject handleInitialize(JSONObject params) {
         JSONObject result = new JSONObject();
 
         JSONObject serverInfo = new JSONObject();
@@ -893,7 +934,8 @@ public class McpServer {
         capabilities.put("logging", logging);
         result.put("capabilities", capabilities);
 
-        result.put("protocolVersion", "2024-11-05");
+        String requested = params.getString("protocolVersion");
+        result.put("protocolVersion", PROTOCOL_VERSIONS.contains(requested) ? requested : PROTOCOL_VERSIONS.get(PROTOCOL_VERSIONS.size() - 1));
         result.put("instructions", buildInstructions());
         return result;
     }

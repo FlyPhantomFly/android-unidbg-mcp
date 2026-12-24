@@ -68,7 +68,7 @@ UNIDBG_PORT=9299 UNIDBG_LIB=/home/dragon/targets/libb794.so \
   timeout 40 java -jar target/unidbg-mcp.jar
 ```
 
-Expect `[McpServer] loaded ... at 0x12000000 (size 0x17c000)` and `listening on http://localhost:9299/sse`, then a clean shutdown. Use a port no deployed slot uses (9239/9240 are live). If `libb794.so` is missing, use another target library and record that the base/size differ from the documented example. A green compile without the smoke test does not prove the runner boots — never report it as passed.
+Expect `[McpServer] loaded ... at 0x12000000 (size 0x17c000)` and `listening on http://localhost:9299/mcp`, then a clean shutdown. Use a port no deployed slot uses (9239/9240 are live). If `libb794.so` is missing, use another target library and record that the base/size differ from the documented example. A green compile without the smoke test does not prove the runner boots — never report it as passed.
 
 The smoke test only proves the server boots. Then run the behavioural probe (about a minute, private ports, no slot touched):
 

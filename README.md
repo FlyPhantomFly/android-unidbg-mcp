@@ -32,7 +32,7 @@ java -jar unidbg-mcp-<version>.jar /path/to/libfoo.so
 
 ```
 [McpServer] loaded /path/to/libfoo.so at 0x12000000 (size 0x17c000)
-[McpServer] listening on http://localhost:9239/sse
+[McpServer] listening on http://localhost:9239/mcp
 ```
 
 Loading the library also runs its `JNI_OnLoad`. unidbg runs the library's code
@@ -41,7 +41,7 @@ in an emulator, but that is not a security sandbox, so be careful with malware.
 Then connect your client. For Claude Code:
 
 ```bash
-claude mcp add --transport http unidbg http://127.0.0.1:9239/sse
+claude mcp add --transport http unidbg http://127.0.0.1:9239/mcp
 ```
 
 [Getting started](docs/getting-started.md) goes through this step by step, with a

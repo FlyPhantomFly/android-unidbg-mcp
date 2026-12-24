@@ -24,7 +24,7 @@ You don't need a phone, an Android emulator or the Android SDK.
 
 ```bash
 mkdir unidbg-demo && cd unidbg-demo
-curl -fLO https://github.com/FlyPhantomFly/android-unidbg-mcp/releases/download/v1.9.0/unidbg-mcp-1.9.0.jar
+curl -fLO https://github.com/FlyPhantomFly/android-unidbg-mcp/releases/download/v1.10.0/unidbg-mcp-1.10.0.jar
 curl -fLO https://raw.githubusercontent.com/zhkl0228/unidbg/55fd7189e4/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so
 ```
 
@@ -39,7 +39,7 @@ as a test file.
 ## 3. Start it
 
 ```bash
-java -jar unidbg-mcp-1.9.0.jar libjnidispatch.so
+java -jar unidbg-mcp-1.10.0.jar libjnidispatch.so
 ```
 
 You will see a long error trace and a warning, followed by the lines that
@@ -48,7 +48,7 @@ matter:
 ```
 [McpServer] WARNING: JNI_OnLoad failed (Illegal JNI version: 0xffffffff), [...]
 [McpServer] loaded libjnidispatch.so at 0x12000000 (size 0x30000)
-[McpServer] listening on http://localhost:9239/sse
+[McpServer] listening on http://localhost:9239/mcp
 ```
 
 The warning is expected with this library. It asks for a Java method that unidbg
@@ -62,14 +62,14 @@ Leave the server running and open a second terminal for the next steps.
 You can test the server before involving an agent:
 
 ```bash
-curl -s http://127.0.0.1:9239/sse -H 'Content-Type: application/json' \
+curl -s http://127.0.0.1:9239/mcp -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_connection","arguments":{}}}'
 ```
 
 The reply should contain this text:
 
 ```
-Android64 ARM64 | Unicorn2Backend (FULL) | unidbg-mcp 1.9.0
+Android64 ARM64 | Unicorn2Backend (FULL) | unidbg-mcp 1.10.0
 ```
 
 If there is no reply, see [Troubleshooting](troubleshooting.md).
@@ -79,7 +79,7 @@ If there is no reply, see [Troubleshooting](troubleshooting.md).
 For Claude Code, run this in the folder where you will use it:
 
 ```bash
-claude mcp add --transport http unidbg http://127.0.0.1:9239/sse
+claude mcp add --transport http unidbg http://127.0.0.1:9239/mcp
 ```
 
 Then start Claude Code. For OpenCode and others, see
@@ -172,7 +172,7 @@ versions don't work here. Stop the server with `Ctrl+C` and start it with the ne
 library:
 
 ```bash
-java -jar unidbg-mcp-1.9.0.jar app/lib/arm64-v8a/libfoo.so
+java -jar unidbg-mcp-1.10.0.jar app/lib/arm64-v8a/libfoo.so
 ```
 
 You can also leave the server running and ask the agent to load the file, giving its

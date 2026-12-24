@@ -811,14 +811,48 @@ def jni_refs(s):
     return kept and gone and n < 10, f"used handle kept={kept}, old handle freed={gone}, {n} strings alive after 300 calls"
 
 
+def mcp_endpoint(s):
+    """/mcp: Streamable HTTP in every protocol version that starts with initialize."""
+    def send(message, method=None, **headers):
+        data = None if message is None else json.dumps(message).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{s.port}/mcp", data, {"Content-Type": "application/json", **headers}, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=8) as r:
+                text = r.read()
+                return r.status, json.loads(text) if text else None
+        except urllib.error.HTTPError as e:
+            return e.code, None
+    rpc = lambda method, id=1, **params: {"jsonrpc": "2.0", "method": method, "params": params, **({"id": id} if id else {})}
+    versions = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
+    seen = {"versions": [send(rpc("initialize", protocolVersion=v))[1]["result"]["protocolVersion"] for v in versions + ["2099-01-01"]] == versions + versions[-1:],
+            "header": [send(rpc("ping"), **{"MCP-Protocol-Version": v})[0] for v in versions + ["2099-01-01"]] == [200] * 4 + [400],
+            "tool": "libc.so" in str(send(rpc("tools/call", name="list_modules", arguments={}))),
+            "no reply": [send(m) for m in (rpc("notifications/initialized", None), {"jsonrpc": "2.0", "id": 5, "result": {}}, [rpc("notifications/initialized", None)])] == [(202, None)] * 3,
+            "refused": [send(m, method, **h)[0] for m, method, h in (([], None, {}), ([1], None, {}), ("x", None, {}), (None, "DELETE", {}), (rpc("ping"), None, {"Origin": "http://evil.example"}))]
+                       == [400, 400, 400, 405, 403]}
+    batch = send([rpc("ping", 1), rpc("notifications/initialized", None), rpc("nope", 2)])[1]
+    seen["batch"] = [(r["id"], "result" in r) for r in batch] == [(1, True), (2, False)]
+    start = time.time()
+    with urllib.request.urlopen(f"http://127.0.0.1:{s.port}/mcp", timeout=8) as stream:  # returns once the headers are there
+        seen["stream at once"] = time.time() - start < 2 and stream.headers["Content-Type"].startswith("text/event-stream")
+        s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="atol", temporary=True)
+        s.atol()
+        lines = []
+        while not any("breakpoint_hit" in line for line in lines) and len(lines) < 50:
+            lines.append(stream.readline().decode())
+        seen["notified"] = any("notifications/message" in line and "breakpoint_hit" in line for line in lines) and not any("endpoint" in line for line in lines)
+    s.tool("continue_execution")
+    return all(seen.values()) and "0x2a" in s.drain(), str(seen)
+
+
 def sse_leak(s):
-    for _ in range(20):
+    for n in range(20):
         with socket.create_connection(("127.0.0.1", s.port)) as c:
-            c.sendall(b"GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            c.sendall(b"GET /%s HTTP/1.1\r\nHost: localhost\r\n\r\n" % (b"sse", b"mcp")[n % 2])
             c.recv(400)
     time.sleep(10)
     dump = subprocess.run([s.jstack, str(s.p.pid)], capture_output=True, text=True, check=True).stdout
-    n = dump.count("McpServer.handleSse")
+    n = dump.count("McpServer.streamSession")
     return n == 0, f"{n} handler threads left 10s after 20 clients disconnected"
 
 
@@ -1708,7 +1742,7 @@ def main():
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
              wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
-             protocol, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
+             protocol, mcp_endpoint, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
              lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr,
              reset, load_other, reset_busy, snapshot, snapshot_speed, hooks, hooks_busy, hook_speed, memory_file]
     if not a.skip_pipe:
