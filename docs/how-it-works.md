@@ -5,7 +5,7 @@ piece of Android code running on your computer. You don't need it to get started
 but it helps when something pauses, times out or gives a result you didn't
 expect.
 
-It describes version 1.10.0. To install the server, see
+It describes version 1.11.0. To install the server, see
 [Getting started](getting-started.md). For a list of every tool, see
 [Tools](tools.md).
 
@@ -294,7 +294,7 @@ those, use a reset. [Tools](tools.md#snapshots-reset-and-switching-library) list
 each one undoes.
 
 Restarting the server also clears everything. You need that only if the server itself
-is stuck, which can happen on Dynarmic.
+is stuck.
 
 ## Hooks
 
@@ -344,14 +344,13 @@ start the server, with the `UNIDBG_BACKEND` variable.
 | | Unicorn2 (default) | Dynarmic |
 |---|---|---|
 | Calls, memory, patches, breakpoints, hooks | Yes | Yes |
-| `step_out` | Yes | Yes |
-| Other step tools | Yes | No |
-| Tracing | Yes | No |
-| Stopping an endless loop | Yes | No, restart the server |
-| Native code uses a bad address | The call fails | The whole server may crash |
+| Tracing | Yes | Yes |
+| Step tools | Yes | All but `next_block` |
+| Stopping an endless loop | Yes | Yes |
+| Native code uses a bad address | The call fails | The call fails |
 
 Start with Unicorn2. Dynarmic is built for speed, so it is worth trying when a
-function you already understand takes too long. Its other limits are listed under
+function you already understand takes too long. See
 [Choosing a backend](configuration.md#choosing-a-backend).
 
 ## What the emulator is not

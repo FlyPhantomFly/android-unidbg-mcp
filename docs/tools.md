@@ -28,7 +28,7 @@ or to check what the agent is doing.
 - On 32-bit targets, an odd address means Thumb code.
 - Some tools need the emulator to be idle or paused. See
   [Idle, paused and running](how-it-works.md#idle-paused-and-running).
-- Tools marked **U** need the Unicorn2 backend, which is the default.
+- `next_block`, marked **U**, needs the Unicorn2 backend, which is the default.
 
 ## Arguments
 
@@ -107,11 +107,11 @@ These work only while a call is paused. They return at once, so use
 | Tool | Parameters | What it does |
 |---|---|---|
 | `continue_execution` | none | Runs to the next breakpoint or the end of the call |
-| `step_into` **U** | *`count`* (1) | Runs that many instructions |
-| `step_over` **U** | none | Runs one instruction. If it calls a function, runs that whole function |
+| `step_into` | *`count`* (1) | Runs that many instructions |
+| `step_over` | none | Runs one instruction. If it calls a function, runs that whole function |
 | `step_out` | none | Runs until the current function returns |
 | `next_block` **U** | none | Runs to the next basic block, a stretch of code without branches |
-| `step_until_mnemonic` **U** | `mnemonic` | Runs to the next instruction of that kind, such as `bl` or `ret` |
+| `step_until_mnemonic` | `mnemonic` | Runs to the next instruction of that kind, such as `bl` or `ret` |
 
 ## Breakpoints
 
@@ -173,10 +173,10 @@ Start a trace, then make the call. The trace ends when the call does.
 
 | Tool | Parameters | What it does |
 |---|---|---|
-| `trace_code` **U** | `begin`, `end`, *`break_on`* | Reports every instruction executed in the range, with register values |
-| `trace_read` **U** | `begin`, `end`, *`break_on`* | Reports reads of that memory, with the instruction responsible |
-| `trace_write` **U** | `begin`, `end`, *`break_on`* | Reports writes to that memory, likewise |
-| `trace_to_file` **U** | `module_name`, or `begin` and `end`; *`format`* (`text`), *`max_instructions`* (1000000) | Writes every instruction executed to a file |
+| `trace_code` | `begin`, `end`, *`break_on`* | Reports every instruction executed in the range, with register values |
+| `trace_read` | `begin`, `end`, *`break_on`* | Reports reads of that memory, with the instruction responsible |
+| `trace_write` | `begin`, `end`, *`break_on`* | Reports writes to that memory, likewise |
+| `trace_to_file` | `module_name`, or `begin` and `end`; *`format`* (`text`), *`max_instructions`* (1000000) | Writes every instruction executed to a file |
 
 The first three deliver events through `poll_events`. `break_on` also pauses the
 call when that address is executed, read or written. At most 10,000 unread events

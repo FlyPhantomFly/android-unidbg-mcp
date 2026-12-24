@@ -24,8 +24,8 @@ You don't need a phone, an Android emulator or the Android SDK.
 
 ```bash
 mkdir unidbg-demo && cd unidbg-demo
-curl -fLO https://github.com/FlyPhantomFly/android-unidbg-mcp/releases/download/v1.10.0/unidbg-mcp-1.10.0.jar
-curl -fLO https://raw.githubusercontent.com/zhkl0228/unidbg/55fd7189e4/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so
+curl -fLO https://github.com/FlyPhantomFly/android-unidbg-mcp/releases/download/v1.11.0/unidbg-mcp-1.11.0.jar
+curl -fLO https://raw.githubusercontent.com/zhkl0228/unidbg/c0dcad30e1/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so
 ```
 
 There may be a newer version on the
@@ -39,7 +39,7 @@ as a test file.
 ## 3. Start it
 
 ```bash
-java -jar unidbg-mcp-1.10.0.jar libjnidispatch.so
+java -jar unidbg-mcp-1.11.0.jar libjnidispatch.so
 ```
 
 You will see a long error trace and a warning, followed by the lines that
@@ -69,7 +69,7 @@ curl -s http://127.0.0.1:9239/mcp -H 'Content-Type: application/json' \
 The reply should contain this text:
 
 ```
-Android64 ARM64 | Unicorn2Backend (FULL) | unidbg-mcp 1.10.0
+Android64 ARM64 | Unicorn2Backend (FULL) | unidbg-mcp 1.11.0
 ```
 
 If there is no reply, see [Troubleshooting](troubleshooting.md).
@@ -172,7 +172,7 @@ versions don't work here. Stop the server with `Ctrl+C` and start it with the ne
 library:
 
 ```bash
-java -jar unidbg-mcp-1.10.0.jar app/lib/arm64-v8a/libfoo.so
+java -jar unidbg-mcp-1.11.0.jar app/lib/arm64-v8a/libfoo.so
 ```
 
 You can also leave the server running and ask the agent to load the file, giving its

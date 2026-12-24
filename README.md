@@ -100,7 +100,7 @@ There are 53, all described in [Tools](docs/tools.md):
 - The server only listens on 127.0.0.1. It has no login, so any program on your
   machine can use it.
 - The default backend, Unicorn2, supports every tool. Dynarmic is the alternative,
-  without tracing and with only one kind of step.
+  and has all of them but `next_block`.
 - One server works on one library at a time. The agent can switch to another, or you
   can run several servers on different ports.
 - Resetting or restarting undoes everything, including patches. Your `.so` file is
@@ -120,7 +120,7 @@ The full list is under [Limitations](docs/configuration.md#limitations).
 | `.opencode/skills/` | Agent skills for using, deploying, reviewing and changing the server; `.claude/skills/` links to them |
 
 The MCP server started as a copy of the one in unidbg, at commit `30911d7e`.
-This project now builds against unidbg `55fd7189e4`. A number of bugs have been
+This project now builds against unidbg `c0dcad30e1`. A number of bugs have been
 fixed since. The fixes are marked `LOCAL UB-nn` in the code. Some are also in
 unidbg by now, such as [local connections only](https://github.com/zhkl0228/unidbg/pull/803)
 and [assembling at the right address](https://github.com/zhkl0228/unidbg/pull/804).

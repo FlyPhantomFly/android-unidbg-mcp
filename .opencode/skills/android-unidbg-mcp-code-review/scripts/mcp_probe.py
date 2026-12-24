@@ -352,6 +352,25 @@ def tracing(s):
     return first and not second, f"events delivered={first}, still active on the next call={second}"
 
 
+def memory_trace(s):
+    """trace_read and trace_write report the accesses in the range, and break_on pauses at one."""
+    c = dict(module_name="libc.so")
+    buf = re.search(r"0x\w+", s.tool("allocate_memory", size=64, data="61626300" + "00" * 60))[0]
+    seen = []
+    for tool, symbol, args in (("trace_read", "strlen", [buf]), ("trace_write", "memset", [buf, "0x41", "0x8"])):
+        area = dict(begin=buf, end=hex(int(buf, 16) + 63))
+        s.tool(tool, **area)
+        s.tool("call_symbol", symbol_name=symbol, args=args, **c)
+        events = [json.loads(x) for x in s.drain().splitlines() if f'"{tool}"' in x]
+        first = events[0] if events else {}
+        seen.append(first.get("address") == buf and ("636261" if tool == "trace_read" else "0x4141") in first.get("hex", first.get("value", "")))
+        s.tool(tool, break_on=buf, **area)
+        seen.append("PAUSED" in s.tool("call_symbol", symbol_name=symbol, args=args, **c))
+        s.tool("continue_execution")
+        seen.append("ret=" in s.drain() and "0x2a" in s.atol())
+    return all(seen), f"event, break_on, result for read and write: {seen}"
+
+
 def edit_while_paused(s):
     s.atol()  # translate it first
     s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="atol", temporary=True)
@@ -603,7 +622,7 @@ def double_resume(s):
         s.tool("add_breakpoint", address=hex(at + off))
     with ThreadPoolExecutor(2) as pool:
         for _ in range(30):
-            s.tool("call_function", address=hex(at), args=["0x400000"])
+            s.tool("call_function", address=hex(at), args=["0x4000000" if s.dynarmic else "0x400000"])
             early += "breakpoint_hit" not in (s.tool("poll_events", timeout_ms=0) or "")  # queued before the PAUSED reply
             r = list(pool.map(lambda _: s.tool("continue_execution") or "", range(2)))
             both += all("Resumed" in x for x in r)
@@ -1281,10 +1300,10 @@ def load_hangs(s):
     at, base = (int(x, 16) for x in (re.search(r"@ 0x(\w+)", s.tool("find_symbol", module_name="libjnidispatch.so", symbol_name="JNI_OnLoad"))[1],
                                     re.search(r"libjnidispatch\.so 0x(\w+)", s.tool("list_modules"))[1]))
     seen = []
-    for code, name in ((b"\0\0\0\x14", "loops"), (b"\0\0\x40\xd4", "traps")):  # b . and hlt #0
+    for code, name in ((b"\0\0\0\x14", "loops"), (b"\0\0\x40\xd4", "traps"), (b"\0\0\x80\xd2\1\0\x40\xf9", "reads null")):  # b ., hlt #0, and a load from 0
         with open(s.lib, "rb") as f:
             data = bytearray(f.read())
-        data[at - base:at - base + 4] = code
+        data[at - base:at - base + len(code)] = code
         path = os.path.join(s.cwd.name, name + ".so")
         with open(path, "wb") as f:
             f.write(data)
@@ -1690,7 +1709,7 @@ def main():
     a.jar, a.lib = os.path.abspath(a.jar), os.path.abspath(a.lib)
     cases = [catalog, call, loopback_only, web_origin, assemble_address, step_out_late, slow_tool, memory_edges, odd_values, unknown_params, call_data, patch_after_run, breakpoint_twice, patch_breakpoint, busy_pauses,
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
-             wide_search, leftover_stop, late_resume, stop_call, event_limit, failed_call, schemas, missing_args, stop_then_use,
+             wide_search, leftover_stop, late_resume, stop_call, memory_trace, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
              protocol, mcp_endpoint, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
              lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr,
@@ -1702,7 +1721,7 @@ def main():
     jobs = [(c.__name__, c, a.lib) for c in cases]
     jobs += [("bad_config", bad_config, None), ("snapshot_memory", snapshot_memory, None), ("memory_file_dir", memory_file_dir, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
-    jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth,
+    jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, memory_trace, jni_natives, trace_file, temporary_over_permanent, pointer_depth,
                                                                            lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, hooks, hooks_busy, memory_file)]
     jobs.append(("load_hangs", load_hangs, jna("arm64-v8a")))
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]

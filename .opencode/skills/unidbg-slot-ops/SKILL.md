@@ -19,7 +19,7 @@ ss -tnH state close-wait 'sport = :9239' | wc -l     # leaked SSE clients
 
 | Symptom | Cause | Action |
 |---|---|---|
-| `check_connection` answers, every other tool hangs | A looping function on Dynarmic (on Unicorn2 use `stop_execution`); on builds without the local fixes, also a breakpoint or ~820 queued calls | Restart the slot |
+| `check_connection` answers, every other tool hangs | A looping function: use `stop_execution`. Before v1.11.0 that does not work on Dynarmic; builds without the local fixes also hang at a breakpoint or after ~820 queued calls | If it does not stop, restart the slot |
 | Calls fail with "waits for a lock that nothing can release" | A call was stopped or crashed while it held a lock | `reset_emulator`, or restart the slot |
 | `CLOSE-WAIT` count keeps growing | A build without the local fixes: disconnected clients are never reaped | Update the slot |
 | Unit is `failed` with exit code 2 | Bad config: missing or invalid library, port or backend. The journal names it | Fix the slot config, then start the unit |

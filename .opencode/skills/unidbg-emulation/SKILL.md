@@ -5,11 +5,11 @@ description: Drive the unidbg MCP server to run Android ARM and ARM64 native cod
 
 # Emulating with the unidbg MCP server
 
-Behaviour below is that of v1.10.0 (2026-12-23). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.11.0 (2026-12-23). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Before v1.11.0, Dynarmic had no tracing and only `step_out`, could not stop a loop, and a bad pointer ended the server. Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
-1. `check_connection`: confirm the backend. `Unicorn2Backend (FULL)` supports everything; Dynarmic (`MINIMAL`) supports calls, memory, patching, breakpoints and `step_out`, but no tracing or other steps.
+1. `check_connection`: confirm the backend. `Unicorn2Backend (FULL)` supports everything; Dynarmic (`PARTIAL`) supports all but `next_block`.
 2. `list_modules`: take the target's base from here. Only offsets carry over between unidbg, IDA and a device.
 3. Work strictly one call at a time.
 
@@ -18,7 +18,7 @@ Behaviour below is that of v1.10.0 (2026-12-23). `check_connection` shows the se
 1. `add_breakpoint_by_offset` (IDA offset) or `add_breakpoint_by_symbol`.
 2. `call_function` / `call_symbol`. It returns the result, or `PAUSED at 0x...` if a breakpoint was hit.
 3. While paused: `get_registers`, `read_memory`, `get_callstack`, `patch`, `trace_code`. `call_*` is refused until the current call finishes.
-4. `continue_execution`, `step_into`, `step_over`, `step_out`, `next_block` or `step_until_mnemonic`. On Dynarmic only `continue_execution` and `step_out` work.
+4. `continue_execution`, `step_into`, `step_over`, `step_out`, `next_block` or `step_until_mnemonic`. `next_block` needs Unicorn2.
 5. `poll_events` until `breakpoint_hit` (back to 3) or `call_completed`, which holds the return value. One poll may return only the first few events, so repeat it.
 
 Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUSED` before resuming.
@@ -27,21 +27,21 @@ Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUS
 
 | Trap | Do instead |
 |---|---|
-| `STILL RUNNING` after 30 s: the function is slow or endless | Keep polling for `call_completed`, or `stop_execution`. On Dynarmic a loop cannot be interrupted; restart the slot. |
+| `STILL RUNNING` after 30 s: the function is slow or endless | Keep polling for `call_completed`, or `stop_execution`. Before v1.11.0, a loop on Dynarmic cannot be interrupted: restart the slot. |
 | "Nothing is paused at a breakpoint" | The call already finished. Set a breakpoint and call again. |
 | "not in debug idle state" | Emulation is running. `poll_events` first. |
-| Dynarmic shows `brk` at an address | A breakpoint is set there. Remove it to see the real instruction. |
+| Dynarmic shows `brk` at an address | Before v1.11.0: a breakpoint or hook is set there. Remove it to see the real instruction. |
 | Tracing a wide range | Every instruction is an event. Trace one function; the trace ends with the call. Beyond 10,000 unpolled events, later ones are dropped and counted. A poll returns 200 events (`max_events`) and says how many are waiting; poll on until `call_completed`. |
 | `Call FAILED` | The native code crashed or needed a Java method unidbg lacks. The slot journal names it. |
 | `read_memory` over 1 MiB is refused | Use `save_memory` (v1.8.0 and newer), or read in chunks. |
 | A call returns nonsense, or an option has no effect | v1.3.1 and older ignore misspelt parameters without a word; newer versions refuse them. The list is called `args`, not `arguments`. |
-| Dynarmic: the server is gone after a call | Native code used a bad pointer, or (v1.3.1 and older) the address was not code. Call only addresses inside a module's code, and prefer Unicorn2 while exploring: there the same mistake is just an error. |
+| Dynarmic: the server is gone after a call | Before v1.11.0: native code used a bad pointer. Update, or use Unicorn2, where the same mistake is just an error. |
 | A stop where you set no breakpoint | v1.3.2 and older: `step_over` or `step_out` was interrupted by a breakpoint, and its own stop was still waiting. Continue. |
 | "No call is in progress", yet something is paused | v1.3.2 and older: `allocate_memory` or `free_memory` hit a breakpoint inside `malloc` or `free`. Use `continue_execution`. |
 | A breakpoint stopped only once | v1.4.0 and older: a temporary breakpoint at the same address replaced it. Set it again. |
 | An event or `call_completed` never arrives | v1.4.0 and older: an earlier `poll_events` that the client gave up on took it. Check the state with `check_connection`; the result itself is lost. |
 | "waits for a lock that nothing can release", or (v1.4.1 and older) a call or `allocate_memory` that hangs | An earlier call was stopped or crashed while it held a lock, often inside `malloc`. `reset_emulator` (before v1.5.0: restart the slot). Until then, `allocate_memory` with `runtime: true` works. Better: let a call finish with `continue_execution` rather than stop it inside `malloc`. |
-| Dynarmic: "restart the server" at a pause | It cannot run that instruction. Read what you need, then restart the slot. v1.4.1 and older gave no warning, and going on or stopping ended the server. |
+| Dynarmic: "restart the server" at a pause | Before v1.11.0: it cannot run that instruction. Read what you need, then restart the slot. Newer versions just fail the call. |
 | The result of a call you cancelled | It arrives as `call_completed` in `poll_events`. v1.4.1 and older lost it. |
 | A thread the library started has done nothing yet | Threads run only while a call waits, e.g. in `pthread_join`. `get_threads` lists them. |
 
@@ -60,7 +60,6 @@ JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass 
 - `reset_emulator` loads the same library again from disk, in well under a second. It discards breakpoints, patches, allocations and Java objects, for every client. Not while a call is paused.
 - `load_library` with an absolute path on the server's machine switches to another library, 32 or 64-bit. If it fails, nothing changes. A restart of the slot goes back to its configured library.
 - Afterwards take addresses from `list_modules` again. A `WARNING` in the reply means that part of the library's setup did not run.
-- Neither helps if a loop on Dynarmic is running or Dynarmic says "restart the server": restart the slot. On Dynarmic, a library that crashes while loading ends the server; try it on Unicorn2 first.
 
 ## Watching calls without pausing (v1.7.0 and newer)
 
@@ -69,8 +68,7 @@ JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass 
 - Hook the first instruction of a function. Elsewhere set `return_type` to `none`, as LR holds no return address there.
 - The log keeps the last 10000 calls, also after `remove_hook` and `restore_snapshot`. `reset_emulator` and `load_library` discard hooks and log.
 - `(did not return)`: the call was stopped, failed, or left by longjmp or an exception. "outside" as caller is your own call.
-- Unicorn2: `step_into`, `next_block` and `step_until_mnemonic` stop at a hook they meet, and where a hooked function returns.
-- Dynarmic: memory at a hook, and where a hooked function returned to, reads as `brk`, as with breakpoints.
+- `step_into`, `next_block` and `step_until_mnemonic` stop at a hook they meet, and where a hooked function returns.
 
 ## Many inputs from the same state (v1.6.0 and newer)
 
@@ -82,7 +80,7 @@ JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass 
 ## Finding and following code (v1.4.0 and newer)
 
 - A Java native method with no `Java_...` export: `list_jni_natives` gives its address, class and signature.
-- A long run: `trace_to_file` before the call, instead of `trace_code`, whose events are dropped after 10,000. The call's result names the file and the hottest code. Search the file with `grep` rather than reading it whole: a line is 100 to 150 bytes. Unicorn2 only. Delete the file afterwards; unless the slot sets `UNIDBG_TRACE_DIR`, it is in the temporary directory, which may be in memory.
+- A long run: `trace_to_file` before the call, instead of `trace_code`, whose events are dropped after 10,000. The call's result names the file and the hottest code. Search the file with `grep` rather than reading it whole: a line is 100 to 150 bytes. Delete the file afterwards; unless the slot sets `UNIDBG_TRACE_DIR`, it is in the temporary directory, which may be in memory.
 
 ## Memory to and from files (v1.8.0 and newer)
 

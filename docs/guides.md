@@ -226,8 +226,6 @@ the lowest byte first.
 `trace_read` does the same for reads, for example to find the code that uses a
 key. To stop at the moment of access, add `break_on` with the address.
 
-Tracing needs the Unicorn2 backend.
-
 ## Record everything a function does
 
 To follow an algorithm step by step, record it to a file:
@@ -338,9 +336,6 @@ contains a `WARNING`, part of the library's own setup did not run.
 
 Everyone connected to this server is switched too. To keep both libraries open, run
 two servers on different ports.
-
-On Dynarmic, a library that crashes while loading takes the server down with it, so
-try an unfamiliar one on Unicorn2 first.
 
 ## Compare with a real device
 

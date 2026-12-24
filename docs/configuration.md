@@ -89,21 +89,11 @@ asks first. To work independently, give each its own server.
 The backend emulates the processor. **Unicorn2** is the default and supports every
 tool. Use it unless you have a reason not to.
 
-**Dynarmic** can call functions, work with memory, patch code, stop at breakpoints,
-log calls with hooks and step out of a function. It cannot trace or do any other kind of step. Consider
-it when a function you already understand runs too slowly.
+**Dynarmic** supports every tool but `next_block`. Consider it when a function you
+already understand runs too slowly.
 
-It also has some catches:
-
-- While a breakpoint or hook is set, reading or disassembling its address shows a `brk`
-  instruction, which Dynarmic puts there, and not the original code. For a hook, that
-  also happens where the function returned to.
-- Native code that uses a bad address, such as `strlen(NULL)`, can take down the
-  whole server. On Unicorn2, the call just fails.
-- An endless loop cannot be stopped. Restart the server.
-- A library that crashes while loading, also with `load_library`, ends the server.
-- If Dynarmic meets an instruction it cannot run, the call pauses for good. You
-  can still read memory and registers, but then you have to restart the server.
+Before 1.11.0, Dynarmic could not trace or take single steps, and an endless loop or
+a bad address in native code meant restarting the server.
 
 ## Limitations
 
@@ -122,7 +112,7 @@ These apply to both backends unless noted.
 - A hook must be on the first instruction of a function. Anywhere else, set
   `return_type` to `none`.
 - The log keeps the last 10,000 calls.
-- On Unicorn2, `step_into`, `next_block` and `step_until_mnemonic` also stop at a hook
+- `step_into`, `next_block` and `step_until_mnemonic` also stop at a hook
   they meet, and where a hooked function returns.
 
 **Java**
@@ -140,8 +130,6 @@ These apply to both backends unless noted.
 **Registers on 32-bit targets**
 
 - `D16` to `D31` cannot be read or changed.
-- On Dynarmic, no floating-point register can. Floating-point arguments and
-  results still work.
 
 **State**
 
@@ -187,14 +175,14 @@ This is only for people who change unidbg itself. You can run the server from an
 unidbg source tree, without the jar. These commands assume that unidbg is in
 `~/github/unidbg` and this repo in `~/github/android-unidbg-mcp`.
 
-The server is written for unidbg commit `55fd7189e4`, so base your changes on that
+The server is written for unidbg commit `c0dcad30e1`, so base your changes on that
 one. With older or newer versions, it may not compile.
 
 Build unidbg once:
 
 ```bash
 cd ~/github/unidbg
-git checkout 55fd7189e4   # or your own branch, based on it
+git checkout c0dcad30e1   # or your own branch, based on it
 ./mvnw install -DskipTests -Dgpg.skip=true
 ```
 

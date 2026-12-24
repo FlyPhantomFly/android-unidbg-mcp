@@ -268,7 +268,7 @@ public class McpTools {
                 param("count", "integer", "Number of instructions. Default 1.")));
         tools.add(toolSchema("step_out", "Run until the current function returns."));
         tools.add(toolSchema("next_block", "Break at next basic block start. Unicorn only."));
-        tools.add(toolSchema("step_until_mnemonic", "Break when specified mnemonic executes. Unicorn only.",
+        tools.add(toolSchema("step_until_mnemonic", "Break when specified mnemonic executes.",
                 param("mnemonic", "string", "e.g. 'bl', 'ret'. Lowercase.")));
         tools.add(toolSchema("poll_events", "Poll runtime events (breakpoint_hit, execution_completed, trace_code/read/write). Also call_completed: the result of a call that paused or timed out.",
                 param("timeout_ms", "integer", "Max ms to wait. Default 10000. 0=no wait."),
@@ -287,7 +287,7 @@ public class McpTools {
                 param("end", "string", "Hex end address"),
                 param("break_on", "string", "Optional. Hex PC to pause on when reached.")));
         tools.add(toolSchema("trace_to_file", "Record every executed instruction of the next call to a file, without the event limit of trace_code. " +
-                        "Give module_name, or begin and end. The call's result then names the file and lists the most executed code. Unicorn2 only.",
+                        "Give module_name, or begin and end. The call's result then names the file and lists the most executed code.",
                 param("module_name", "string", "Optional. Record all code of this module"),
                 param("begin", "string", "Optional. Hex start address"),
                 param("end", "string", "Optional. Hex end address"),
@@ -349,7 +349,7 @@ public class McpTools {
             tools.add(toolSchema("reset_emulator", "Start afresh: load the current library again, from disk, into a new emulator. Discards breakpoints, patches, memory and Java objects. " +
                     "Frees locks that a stopped call left behind. Not while a call is paused."));
             tools.add(toolSchema("load_library", "Load another library into a new emulator and discard the current one, as reset_emulator does. If loading fails, nothing changes. " +
-                            "32 or 64-bit is detected. Runs the library's initialisers and JNI_OnLoad: on Dynarmic, a crash there ends the server.",
+                            "32 or 64-bit is detected. Runs the library's initialisers and JNI_OnLoad.",
                     param("path", "string", "Absolute path of the .so file on the server's machine")));
         }
 

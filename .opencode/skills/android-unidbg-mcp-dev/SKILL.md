@@ -27,7 +27,7 @@ While a call is paused at a breakpoint, queued work runs nested inside that call
 2. **A parameter is required unless its description contains the word "optional" or "default".** The schema and the check are both derived from that text.
 3. Hex values are `string` parameters. JSON numbers are refused there, because `16` would be read as `0x16`.
 4. Check everything that reaches native code: sizes, null, mapped, executable. Unicorn, Dynarmic and Keystone abort the whole JVM on bad input.
-5. Refuse with `errorResult` what a backend cannot do. Dynarmic has no tracing and no single steps.
+5. Refuse with `errorResult` what a backend cannot do. Dynarmic has no `next_block`. The probe holds both backends to the same results; add an exception only for that.
 6. Anything set for one call (hooks, step breakpoints, traces) is removed in the `finally` of `doCallFunction`.
 7. Write to code only through `writeCode`; it drops translated code and lifts Dynarmic's breakpoints.
 8. A tool that needs classes from unidbg-android (the VM) belongs in the runner, through `server.addHostTool`: the `mcp` package must also compile inside unidbg-api, for overlay mode.

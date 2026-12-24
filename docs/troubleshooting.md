@@ -75,9 +75,6 @@ If you think it will never end:
 3. If it is a loop waiting for something, find out what: a thread, a time or a value
    that Java code would normally set.
 
-On Dynarmic, an endless loop cannot be stopped. Restart the server, and use
-Unicorn2 to investigate.
-
 "Operation timed out waiting for debugger thread" means that another client's call
 was still running. Try again later.
 
@@ -117,14 +114,13 @@ lists them.
   or use `trace_to_file`.
 - The hook log keeps the last 10,000 calls. `reset_emulator` and `load_library` clear it.
 - A trace covers one call and must be started before it, or during a pause.
-- Traces and most step tools don't work on Dynarmic.
 
 ## The server disappeared
 
-On Dynarmic, native code that uses a bad address can end the whole server. Start it
-again with Unicorn2, where the same mistake is only a failed call.
+Before 1.11.0, native code that used a bad address could end the whole server on
+Dynarmic. Update to a newer version.
 
-If it happens on Unicorn2, that is a bug worth reporting. Java usually leaves a file
+If it still happens, that is a bug worth reporting. Java usually leaves a file
 named `hs_err_pid<number>.log` in the folder where the server was started.
 
 ## Reporting a bug
