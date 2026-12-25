@@ -24,8 +24,8 @@ You don't need a phone, an Android emulator or the Android SDK.
 
 ```bash
 mkdir unidbg-demo && cd unidbg-demo
-curl -fLO https://github.com/FlyPhantomFly/android-unidbg-mcp/releases/download/v1.11.0/unidbg-mcp-1.11.0.jar
-curl -fLO https://raw.githubusercontent.com/zhkl0228/unidbg/c0dcad30e1/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so
+curl -fLO https://github.com/FlyPhantomFly/android-unidbg-mcp/releases/download/v1.12.0/unidbg-mcp-1.12.0.jar
+curl -fLO https://raw.githubusercontent.com/zhkl0228/unidbg/b1371a6881/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so
 ```
 
 There may be a newer version on the
@@ -39,7 +39,7 @@ as a test file.
 ## 3. Start it
 
 ```bash
-java -jar unidbg-mcp-1.11.0.jar libjnidispatch.so
+java -jar unidbg-mcp-1.12.0.jar libjnidispatch.so
 ```
 
 You will see a long error trace and a warning, followed by the lines that
@@ -52,7 +52,9 @@ matter:
 ```
 
 The warning is expected with this library. It asks for a Java method that unidbg
-does not provide, and everything on this page works without it.
+does not provide, and everything on this page works without it. The full warning
+names the method; [Answer a Java method](guides.md#answer-a-java-method) shows how
+to give it a value.
 
 Leave the server running and open a second terminal for the next steps.
 `Ctrl+C` stops it.
@@ -69,7 +71,7 @@ curl -s http://127.0.0.1:9239/mcp -H 'Content-Type: application/json' \
 The reply should contain this text:
 
 ```
-Android64 ARM64 | Unicorn2Backend (FULL) | unidbg-mcp 1.11.0
+Android64 ARM64 | Unicorn2Backend (FULL) | unidbg-mcp 1.12.0
 ```
 
 If there is no reply, see [Troubleshooting](troubleshooting.md).
@@ -167,18 +169,28 @@ unzip app.apk 'lib/arm64-v8a/*' -d app
 If there is no `lib` folder, the app has no native code or keeps it in a separate
 "split" APK, usually with `arm64_v8a` in its name.
 
-Choose a file from `arm64-v8a` (64-bit) or `armeabi-v7a` (32-bit). The `x86`
-versions don't work here. Stop the server with `Ctrl+C` and start it with the new
-library:
+The easiest way is to give the server the whole APK and the name of the library.
+Stop the server with `Ctrl+C` and start it like this:
 
 ```bash
-java -jar unidbg-mcp-1.11.0.jar app/lib/arm64-v8a/libfoo.so
+UNIDBG_APK=$PWD/app.apk java -jar unidbg-mcp-1.12.0.jar libfoo.so
 ```
 
-You can also leave the server running and ask the agent to load the file, giving its
-full path. See [Switch to another library](guides.md#switch-to-another-library).
+The server takes the 64-bit library from `lib/arm64-v8a` if the APK has one, else
+the 32-bit one from `lib/armeabi-v7a`. With the APK, unidbg can also answer the
+library's questions about the app, such as its package name and signature, and
+loads the app's other libraries that this one needs. If the libraries are in a
+split APK, keep it in the same folder as the main one.
 
-If the library needs others from the same app, keep them together in that folder.
+You can also extract a file from `arm64-v8a` (64-bit) or `armeabi-v7a` (32-bit)
+and give its path instead. The `x86` versions don't work here:
+
+```bash
+java -jar unidbg-mcp-1.12.0.jar app/lib/arm64-v8a/libfoo.so
+```
+
+Or leave the server running and ask the agent to load the library, giving the full
+path of the APK or the file. See [Switch to another library](guides.md#switch-to-another-library).
 
 Loading a library runs some of its code, and unidbg is not a security sandbox.
 Open anything you don't trust in a disposable virtual machine.
@@ -187,5 +199,5 @@ Open anything you don't trust in a disposable virtual machine.
 
 - [How it works](how-it-works.md) explains pauses, events and offsets.
 - [Guides](guides.md) shows how to do common jobs.
-- [Tools](tools.md) describes all 53 tools.
+- [Tools](tools.md) describes all 56 tools.
 - [Running it as a service](unidbg-mcp-setup.md) keeps the server running for you.

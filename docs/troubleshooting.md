@@ -18,16 +18,24 @@ server's log. That is the terminal you started it in or, for a service,
 
 | Message | Meaning |
 |---|---|
-| "cannot start with this configuration" | The rest of the line says what is wrong: the library, the port or the backend |
+| "cannot start with this configuration" | The rest of the line says what is wrong: the library, the APK, the port or the backend |
 | `the file is cut off` | The file is incomplete. Copy or extract it again |
 | `not an ARM library` | It was built for another processor, such as x86. Use the one from `arm64-v8a` or `armeabi-v7a` |
-| `not an ELF file` | The file is not a native library. Did you give it the APK? See [Use your own library](getting-started.md#8-use-your-own-library) |
+| `not an ELF file` | The file is not a native library. For an APK, give it as `UNIDBG_APK` and the library's name as the library. See [Use your own library](getting-started.md#8-use-your-own-library) |
+| `not an APK` | The file given as the APK is no zip file, or has no `AndroidManifest.xml` |
+| `is in neither lib/arm64-v8a nor lib/armeabi-v7a` | The APK has no such library. `unzip -l app.apk 'lib/*'` lists those it has; a split APK must be in the same folder |
+| `unidbg cannot read the APK` | unidbg's APK parser failed on it. Extract the library and give its path, without the APK |
 | `Address already in use` | Another program, perhaps an earlier server, uses the port. Stop it, or choose another port |
 | `UnsupportedClassVersionError` | Your Java is older than 11 |
 
 "WARNING: JNI_OnLoad failed" is not one of these. The server is running, but the
 library could not finish its own setup. Functions that depend on that setup may
-fail or give wrong results.
+fail or give wrong results. If the warning names a Java method, see
+[Answer a Java method](guides.md#answer-a-java-method).
+
+"WARNING: unidbg cannot read the version from the manifest" is not one either. The
+APK's resource table defeats unidbg's parser, often on purpose. The library loads;
+only Java calls that ask for the app's version fail.
 
 ## The client can't connect or has no tools
 
@@ -44,7 +52,8 @@ name other than `localhost` or `127.0.0.1`.
 
 | Message | Meaning |
 |---|---|
-| "Call FAILED: the emulated code raised an exception" | The code used a bad address, or needed a Java method that unidbg lacks. The log says which. Check your arguments first |
+| "Call FAILED: the emulated code raised an exception" | The code used a bad address, or needed a Java method that unidbg lacks. The message says which. Check your arguments first |
+| "has no answer: set_java_answer can supply the device's value" | The code called a Java method that unidbg cannot answer. See [Answer a Java method](guides.md#answer-a-java-method) |
 | "waits for a lock that nothing can release" | An earlier call was stopped or crashed while holding a lock. Use `reset_emulator`, or `restore_snapshot` if you saved one before that call. Until then, `allocate_memory` works with `runtime: true` |
 | "Cannot call function while emulator is running" | An earlier call is paused. Finish it with `continue_execution`, or end it with `stop_execution` |
 | "Emulator is not in debug idle state" | Code is running. Use `poll_events` until it pauses or completes |
@@ -103,6 +112,10 @@ lists them.
 - **It takes a 64-bit number on a 32-bit target.** Write it as `"l:0x1234"`.
 - **An earlier patch or call left something behind.** Use `reset_emulator` to be sure.
 - **`JNI_OnLoad` failed at startup**, so something was never set up.
+- **A Java answer is not the device's value.** `list_java_calls` lists the answers
+  and how often each was used. Remove one with `remove_java_answer`.
+- **The library needs its app.** Load it with its APK, so that unidbg can answer
+  package name, version and signatures.
 - **The code behaves differently in an emulator.** See
   [Compare with a real device](guides.md#compare-with-a-real-device).
 

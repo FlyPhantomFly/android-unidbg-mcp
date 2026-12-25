@@ -61,10 +61,11 @@ UNIDBG_PORT=9239
 UNIDBG_LIB=/home/you/targets/libfoo.so
 ```
 
-You can add two optional lines:
+You can add optional lines:
 
 | Setting | Purpose |
 |---|---|
+| `UNIDBG_APK=/home/you/apps/app.apk` | The app's APK. `UNIDBG_LIB` can then be just the library's name, such as `libfoo.so`. See [Loading from an APK](tools.md#loading-from-an-apk) |
 | `UNIDBG_BACKEND=dynarmic` | Use Dynarmic in place of Unicorn2. See [Choosing a backend](configuration.md#choosing-a-backend) |
 | `UNIDBG_TRACE_DIR=/a/directory/on/disk` | Where `trace_to_file` and `save_memory` put their files, and the only place `load_memory` reads from. The default is the temporary directory, which may be in memory |
 

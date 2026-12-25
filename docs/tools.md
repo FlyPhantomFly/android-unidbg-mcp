@@ -1,6 +1,6 @@
 # Tools
 
-This is the reference for all 53 tools. Your agent already knows their names and
+This is the reference for all 56 tools. Your agent already knows their names and
 parameters, because the server tells it. Use this page to see what is possible,
 or to check what the agent is doing.
 
@@ -13,6 +13,7 @@ or to check what the agent is doing.
 - [Hooks](#hooks)
 - [Tracing](#tracing)
 - [Modules and symbols](#modules-and-symbols)
+- [Java answers](#java-answers)
 - [Memory](#memory)
 - [Registers and stack](#registers-and-stack)
 - [Assembly](#assembly)
@@ -213,6 +214,65 @@ registered while the library loads; find those with `list_jni_natives`.
 Only exported names can be looked up. For any other function, use its offset from
 a disassembler.
 
+## Java answers
+
+Native code calls Java methods and reads Java fields through JNI. unidbg answers
+common Android ones itself. Any other fails the call, or `JNI_OnLoad`, and the
+message names the signature. JNA's `libjnidispatch.so`, for example:
+
+```
+load_library { path: "/path/to/libjnidispatch.so" }
+  loaded /path/to/libjnidispatch.so at 0x12000000 (size 0x30000)
+  WARNING: JNI_OnLoad failed (... java.lang.UnsupportedOperationException: java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;),
+  so functions it registers or prepares may not work. The Java method java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;
+  has no answer: set_java_answer can supply the device's value. Then reset_emulator runs JNI_OnLoad again.
+```
+
+A failed `call_function` ends with the same advice.
+
+| Tool | Parameters | What it does |
+|---|---|---|
+| `list_java_calls` | none | Lists the Java methods and fields that had no answer since this emulator started, how often, and the last first argument; and the answers you set, with how often each was used |
+| `set_java_answer` | `signature`, `value`, *`first_arg`* | Gives the value that a Java method returns or a field holds. With `first_arg`, only for calls whose first argument is that |
+| `remove_java_answer` | `signature`, *`first_arg`* | Removes an answer. `signature: "all"` removes every one |
+
+The `value` depends on the type at the end of the signature:
+
+| Type | Write |
+|---|---|
+| `V` (returns nothing) | `void`: the call does nothing and returns |
+| `Z` | `true` or `false` |
+| `B`, `C`, `S`, `I`, `J` | A number, decimal or hex with `0x`: `42`, `-1`, `0xff` |
+| `F`, `D` | A decimal number: `1.5` |
+| `Ljava/lang/String;` | The text itself. `null` is no string; `js:null` is the text "null" |
+| `[B` | `jb:` and hex bytes: `jb:48656c6c6f` |
+| Another object | `null`; `new` for an object of the declared class; `new:some/Class` for one of that class; `js:text` for a string |
+| A constructor, `<init>` | `new` |
+
+`first_arg` is the text of a string, a decimal number, `true` or `false`, the hex
+of a byte array, or `null`. An answer with `first_arg` is used before one without.
+
+Answers apply from the next call. They stay until removed, also after
+`reset_emulator` and `load_library`, because they describe the app. `JNI_OnLoad`
+has run by the time you answer, so use `reset_emulator` to run it again:
+
+```
+set_java_answer { signature: "java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;", value: "UTF-8", first_arg: "file.encoding" }
+reset_emulator {}
+list_java_calls {}
+  No Java call went unanswered since this emulator started.
+  1 answer(s):
+    java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String; when the first argument is file.encoding -> UTF-8  used 1 time
+```
+
+Take each value from the device, with Frida or `adb`. A value that only looks
+right goes into the result unnoticed. Answer only what a failure asks for: an
+answer nobody uses claims something about the app that may not be true.
+`list_java_calls` shows how often each answer was used.
+
+Answers return fixed values. They cannot run code, keep state between calls, or
+depend on more than the first argument. For that, write a unidbg harness in Java.
+
 ## Memory
 
 | Tool | Parameters | What it does |
@@ -296,7 +356,7 @@ None of these work while a call is paused. Finish or stop it first.
 | `save_snapshot` | none | Saves the emulator's memory and registers. There is one snapshot, so saving again replaces it |
 | `restore_snapshot` | none | Goes back to the snapshot. You can do this as often as you like |
 | `reset_emulator` | none | Loads the same library again, from disk, into a new emulator |
-| `load_library` | `path` | Loads another library, 32-bit or 64-bit, into a new emulator. The path must be absolute |
+| `load_library` | `path`, *`apk`* | Loads another library, 32-bit or 64-bit, into a new emulator. `path` is absolute, or with `apk` the name of a library inside the APK, such as `libfoo.so` |
 
 They differ in what they undo:
 
@@ -308,6 +368,7 @@ They differ in what they undo:
 | The hook log | Kept | Discarded |
 | Java objects, open files, signal handlers | Not restored | Discarded |
 | The snapshot | Kept | Discarded |
+| Answers set with `set_java_answer` | Kept | Kept |
 
 `save_snapshot` is refused if the library has threads of its own, or if the emulator
 uses more than 512 MB. `restore_snapshot` is refused if libraries were loaded or
@@ -319,5 +380,32 @@ enough, the save is refused and the previous snapshot stays. Start Java with a l
 
 If `load_library` fails, the emulator you had is still there, unchanged. After a
 restart, the server goes back to the library it was started with.
+
+### Loading from an APK
+
+Give `load_library` the app's APK as `apk`, or start the server with
+[`UNIDBG_APK`](configuration.md#settings). Then:
+
+- unidbg answers the package name, version and signatures from the APK, and serves
+  its assets, when the library asks for them through JNI;
+- `path` can name a library inside the APK: `libfoo.so`, `foo` or
+  `lib/arm64-v8a/libfoo.so`. An absolute path to a `.so` file still works;
+- the app's own libraries that this one needs are loaded from the APK, its
+  `config.arm64_v8a.apk` or `config.armeabi_v7a.apk` split, or any APK beside it
+  with the same package and version;
+- the library is 64-bit if the APK has it in `lib/arm64-v8a`, else 32-bit;
+- the process name, which `/proc/self/cmdline` gives, is the package name, as on
+  a device.
+
+`reset_emulator` keeps the APK. `load_library` without `apk` drops it.
+
+```
+load_library { apk: "/home/me/app.apk", path: "libfoo.so" }
+  loaded libfoo.so from APK /home/me/app.apk (package com.example.app, version 1.2) at 0x12000000 (size 0x3c000)
+```
+
+unidbg's APK parser fails on some resource tables, notably ones made to break
+such tools. The library then still loads, with a warning that the version cannot
+be read.
 
 [Guides](guides.md#try-many-inputs-from-the-same-state) shows how to use them.

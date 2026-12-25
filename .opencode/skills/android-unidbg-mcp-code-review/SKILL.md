@@ -9,9 +9,9 @@ A review judges whether a change is correct, safe, tested, and consistent with t
 
 ## Standing facts about this repo (verify, don't assume)
 
-- **Two layers, two owners.** The MCP protocol layer `com.github.unidbg.mcp` (`McpServer`, `McpTools`, `McpSession`, `DebuggerLoop`) is vendored from upstream unidbg, where it is upstream-owned code. Since 2026-12-21 it **deliberately differs** from upstream: every local change is a bug fix marked `LOCAL UB-nn` and recorded for upstream PRs in `docs/UPSTREAM-BUGS.md`, which is local-only and gitignored. `TraceFile` is this repo's own addition. The shade filter in `pom.xml` strips the artifact's copies. This repo's own code is the runner `src/main/java/McpServer.java` (CLI/env config, emulator boot, target load, queued tool-call poll loop) plus the build, systemd deployment and docs.
+- **Two layers, two owners.** The MCP protocol layer `com.github.unidbg.mcp` (`McpServer`, `McpTools`, `McpSession`, `DebuggerLoop`) is vendored from upstream unidbg, where it is upstream-owned code. Since 2026-12-21 it **deliberately differs** from upstream: every local change is a bug fix marked `LOCAL UB-nn` and recorded for upstream PRs in `docs/UPSTREAM-BUGS.md`, which is local-only and gitignored. `TraceFile`, `CallHooks`, `Snapshot` and `MemoryFile` are this repo's own additions, and `LOCAL EXTENSION` marks additions inside upstream's classes. The shade filter in `pom.xml` strips the artifact's copies. This repo's own code is the runner `src/main/java/McpServer.java` (CLI/env config, APK and library loading, emulator boot, queued tool-call poll loop) and `src/main/java/JavaAnswers.java` (a `Jni` proxy for `set_java_answer`), the unit tests in `src/test/java`, plus the build, systemd deployment and docs.
 - **Pin.** unidbg arrives from JitPack at commit `${unidbg.version}` (groupId `com.github.zhkl0228.unidbg`). JitPack's generated POMs are invalid, so every transitive dependency is pinned explicitly in `pom.xml`; those versions must match what unidbg declares at the pinned commit, not at some older tag.
-- **53 tools**, implemented in `src/main/java/com/github/unidbg/mcp/McpTools.java` (`list_jni_natives` in the runner), documented in `docs/tools.md`.
+- **56 tools**, implemented in `src/main/java/com/github/unidbg/mcp/McpTools.java` (`list_jni_natives`, `set_java_answer`, `remove_java_answer` and `list_java_calls` in the runner, as host tools), documented in `docs/tools.md`.
 - **Deployment.** systemd user template `unidbg-mcp@N.service`, slot configs under `~/.config/unidbg/slot-N.conf`. Slot 1 (port 9239) runs the standalone fat jar (`target/unidbg-mcp.jar`, Main-Class `McpServer`) since 2026-12-21; rebuilding replaces the jar under it, so review builds belong in a separate copy of the tree. Overlay mode from the `~/github/unidbg` checkout (local `deployment` branch) is the alternative. `master` in that checkout must stay a pristine upstream mirror so pulls fast-forward.
 - Java 11+ required; the deployed service pins Java 21 (`/usr/lib/jvm/java-21-openjdk-amd64`). Maven wrapper 3.9.9 — no system Maven needed.
 - **Skills.** Real files live in `.opencode/skills/`; `.claude/skills/` holds relative symlinks to them. Edit only the former, and add a symlink for each new skill.
@@ -63,24 +63,27 @@ The contract is that **every difference is a recorded one**. Match each hunk to 
 Build in the frozen copy: slot 1 runs the jar in this repo's `target/`.
 
 ```bash
-JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./mvnw -B -DskipTests clean package   # clean: otherwise shade repackages the old fat jar
+JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./mvnw -B clean package   # clean: otherwise shade repackages the old fat jar; runs the unit tests
 UNIDBG_PORT=9299 UNIDBG_LIB=/home/dragon/targets/libb794.so \
   timeout 40 java -jar target/unidbg-mcp.jar
 ```
 
 Expect `[McpServer] loaded ... at 0x12000000 (size 0x17c000)` and `listening on http://localhost:9299/mcp`, then a clean shutdown. Use a port no deployed slot uses (9239/9240 are live). If `libb794.so` is missing, use another target library and record that the base/size differ from the documented example. A green compile without the smoke test does not prove the runner boots — never report it as passed.
 
-The smoke test only proves the server boots. Then run the behavioural probe (about a minute, private ports, no slot touched):
+The unit tests (`src/test/java`) cover the runner's checks without an emulator; a failure there is a finding. The smoke test only proves the server boots. Then run the behavioural probe (two to three minutes per backend, private ports, no slot touched):
 
 ```bash
-python3 .opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py target/unidbg-mcp.jar /home/dragon/targets/libb794.so
+python3 .opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py target/unidbg-mcp.jar /home/dragon/targets/libb794.so \
+    --apk-sample <unidbg checkout at the pin>/unidbg-android/src/test/resources/apk/with_resources.apk
 ```
+
+The `apk` case builds APKs from that sample's manifest and the `--jna` libraries; without the sample it reports `SKIP` in its detail.
 
 Run it for both `--backend unicorn2` and `--backend dynarmic`. Every case must print `OK` (`SKIP` means a test library is missing: report it as skipped); a `DEFECT` or `ERROR` is a finding. On a busy machine timeouts are not: check the load, then rerun those cases with `--only NAME --jobs 2`.
 
 ### 5. Catalog, docs, and deployment drift
 
-- Count tool registrations in `McpTools.java` and compare with the "53 tools" and the parameters in `docs/tools.md`, and with the count in `README.md` and `docs/getting-started.md`. When a slot is connected, `check_connection` + the tool list is the live cross-check.
+- Count tool registrations in `McpTools.java` and compare with the "56 tools" and the parameters in `docs/tools.md`, and with the count in `README.md` and `docs/getting-started.md`. When a slot is connected, `check_connection` + the tool list is the live cross-check.
 - Claims in `README.md` and `docs/` are falsifiable; check the load-bearing ones: pin sha, base address/size example, backend capability matrix, Java version, setup commands, `~/.m2`/JitPack behavior.
 - Repo copies (`systemd/`, `slots/`, and the `mcp/` copies in `~/github/unidbg`) versus deployed `~/.config/systemd/user/` and `~/.config/unidbg/`. Unit `WorkingDirectory`, override Java pin, unique ports, existing library paths.
 - Deployment evidence is `systemctl --user status` plus journal lines (`loaded ...`, `listening ...`), not the description in the docs.

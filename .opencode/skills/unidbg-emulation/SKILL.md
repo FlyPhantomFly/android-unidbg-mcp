@@ -1,11 +1,11 @@
 ---
 name: unidbg-emulation
-description: Drive the unidbg MCP server to run Android ARM and ARM64 native code off-device. Use whenever unidbg tools (check_connection, call_function, call_symbol, add_breakpoint_by_offset, patch, trace_code, poll_events) are available and the user wants to call or emulate a function in a .so, dump or patch emulated memory, replay a device capture, or compare emulation with a device. Also use when an unidbg tool hangs, a breakpoint never fires, or a patch has no effect. For starting, restarting or retargeting a slot, use unidbg-slot-ops.
+description: Drive the unidbg MCP server to run Android ARM and ARM64 native code off-device. Use whenever unidbg tools (check_connection, call_function, call_symbol, add_breakpoint_by_offset, patch, trace_code, poll_events, set_java_answer) are available and the user wants to call or emulate a function in a .so or an APK's library, dump or patch emulated memory, supply Java values a library asks for, replay a device capture, or compare emulation with a device. Also use when an unidbg tool hangs, a breakpoint never fires, a call fails on a Java method, or a patch has no effect. For starting, restarting or retargeting a slot, use unidbg-slot-ops.
 ---
 
 # Emulating with the unidbg MCP server
 
-Behaviour below is that of v1.11.0 (2026-12-23). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Before v1.11.0, Dynarmic had no tracing and only `step_out`, could not stop a loop, and a bad pointer ended the server. Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.12.0 (2026-12-24). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Before v1.11.0, Dynarmic had no tracing and only `step_out`, could not stop a loop, and a bad pointer ended the server. Before v1.12.0 there are no Java answers and no `apk` for `load_library`. Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
@@ -32,7 +32,7 @@ Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUS
 | "not in debug idle state" | Emulation is running. `poll_events` first. |
 | Dynarmic shows `brk` at an address | Before v1.11.0: a breakpoint or hook is set there. Remove it to see the real instruction. |
 | Tracing a wide range | Every instruction is an event. Trace one function; the trace ends with the call. Beyond 10,000 unpolled events, later ones are dropped and counted. A poll returns 200 events (`max_events`) and says how many are waiting; poll on until `call_completed`. |
-| `Call FAILED` | The native code crashed or needed a Java method unidbg lacks. The slot journal names it. |
+| `Call FAILED` | The native code crashed or needed a Java method unidbg lacks. The message names the method (v1.12.0: with "has no answer"); see Java answers below. Older versions: the slot journal names it. |
 | `read_memory` over 1 MiB is refused | Use `save_memory` (v1.8.0 and newer), or read in chunks. |
 | A call returns nonsense, or an option has no effect | v1.3.1 and older ignore misspelt parameters without a word; newer versions refuse them. The list is called `args`, not `arguments`. |
 | Dynarmic: the server is gone after a call | Before v1.11.0: native code used a bad pointer. Update, or use Unicorn2, where the same mistake is just an error. |
@@ -59,7 +59,25 @@ JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass 
 
 - `reset_emulator` loads the same library again from disk, in well under a second. It discards breakpoints, patches, allocations and Java objects, for every client. Not while a call is paused.
 - `load_library` with an absolute path on the server's machine switches to another library, 32 or 64-bit. If it fails, nothing changes. A restart of the slot goes back to its configured library.
+- A library of an app (v1.12.0): `load_library` with `apk` (absolute) and `path: "libfoo.so"`. unidbg then answers package name, version and signatures, serves assets, and loads the app's own dependencies from the APK and its splits beside it. 64-bit if the APK has `lib/arm64-v8a`. `reset_emulator` keeps the APK; `load_library` without `apk` drops it. Prefer this over an extracted `.so` whenever the APK is at hand.
 - Afterwards take addresses from `list_modules` again. A `WARNING` in the reply means that part of the library's setup did not run.
+
+## Java answers (v1.12.0 and newer)
+
+Native code that calls a Java method or reads a field unidbg does not implement fails the call (or `JNI_OnLoad`), naming the signature, e.g. `java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;`.
+
+1. `list_java_calls`: the signatures without an answer since this emulator started, with counts and the last first argument.
+2. Get the device's value for exactly that call: Frida (`Java.use("java.lang.System").getProperty("file.encoding")`), `adb shell getprop`, or the APK. Ask the user if you cannot.
+3. `set_java_answer` with `signature`, `value` and, when the method takes arguments, `first_arg` for the argument seen. Values: `void`, `true`/`false`, numbers (decimal or `0x`), text for a String, `null`, `jb:hex`, `new` / `new:some/Class` for an object, `new` for a constructor.
+4. `reset_emulator` if it was `JNI_OnLoad` that failed, then call again. Repeat with the next signature: each answer can lead the code somewhere new.
+
+Rules, as in upstream's harness skill (`unidbg-harness` in the unidbg repo):
+- **Answer only what a failure asks for.** No pre-filled "usual" methods: an unused answer is a false claim about the app. `list_java_calls` shows how often each answer was used.
+- **Unknown stays loud.** Prefer `first_arg` over a blanket answer, so a new argument fails instead of getting the old value.
+- **Values come from the device.** A plausible invented value (serial, signature, time) silently changes the result. Say so if a value could not be captured, and report which answers a result depended on.
+- Answers are fixed values: no code, no state between calls. When a method needs that, the job needs a Java harness (upstream's skill shows how), not this server.
+
+Answers stay across `reset_emulator` and `load_library` until `remove_java_answer` (`signature: "all"` clears them). A warning that unidbg cannot read the APK's version means the APK's resource table defeats its parser, often deliberately; only Java calls asking for the version fail.
 
 ## Watching calls without pausing (v1.7.0 and newer)
 

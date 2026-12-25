@@ -24,6 +24,14 @@ Work top to bottom; skip a section only by recording why. Each check names the f
 - [ ] Target load: `JNI_OnLoad` invocation and failure handling; emulator lifecycle and shutdown hook; state reset on restart is the documented mechanism for switching targets.
 - [ ] Tool-call poll loop: one queued operation at a time, response pairing (no crossed/dropped responses), bounded waiting. A paused or slow call must still deliver its result as `call_completed`. Repeat the `stepping` probe case under load after touching this: it has had a timing bug.
 - [ ] Java-version pitfalls (Java 8 ELF loader `Bytecode.position` break) remain documented.
+- [ ] APK loading (`Spec`, `UNIDBG_APK`, `load_library` `apk`): relative paths, missing files, non-APK zips and libraries absent from the APK are refused before the old emulator is touched; the ABI follows the APK's `lib/` directory; `reset_emulator` keeps the APK. Remember unidbg treats any APK in the same directory with the same package and version as a split.
+- [ ] Reflection into unidbg internals still matches the pin: `BaseVM.localRefs` / `LocalRefs.mainThread` / `end` / `pushFirstFrames` (releasing JNI references between calls), `UniThreadDispatcher.taskList` (deadlock detection hooks `iterator()` and `toArray()`), `AbstractARMDebugger.mcpServer`, `BaseVM.classMap`, `DvmClass.nativesMap`. A pin bump that renames any of these breaks calls at run time, not at compile time: the probe's `call`, `jni_refs`, `lock_left` and `jni_natives` catch it.
+
+## Java answers (`src/main/java/JavaAnswers.java`)
+
+- [ ] A call without an answer still fails with its signature and is listed by `list_java_calls`; nothing is answered with an invented default (no `FallbackJni` behaviour).
+- [ ] The proxy covers both the `String signature` and the `DvmMethod`/`DvmField` overloads of `Jni`, so an answer applies however unidbg dispatches the call.
+- [ ] Values are checked against the signature's type when set, not when called; the unit tests in `JavaAnswersTest` cover each type.
 
 ## McpTools
 
@@ -36,7 +44,7 @@ Work top to bottom; skip a section only by recording why. Each check names the f
 
 ## Docs
 
-- [ ] Tool count (44) and parameter tables match the implementation.
+- [ ] Tool count (56) and parameter tables match the implementation.
 - [ ] Falsifiable claims checked: pin sha, `libb794.so` base `0x12000000`/size `0x17c000`, backend matrix, Java version, install/smoke commands, `~/.m2` and JitPack behavior.
 - [ ] Deployment docs match the deployed unit and slot configs (paths, ports, WorkingDirectory, Java override).
 

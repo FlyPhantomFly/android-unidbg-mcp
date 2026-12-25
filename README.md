@@ -35,6 +35,13 @@ java -jar unidbg-mcp-<version>.jar /path/to/libfoo.so
 [McpServer] listening on http://localhost:9239/mcp
 ```
 
+If the library belongs to an app, give the APK too. unidbg then answers package
+name, version and signatures from it, and loads the app's other libraries from it:
+
+```bash
+UNIDBG_APK=/path/to/app.apk java -jar unidbg-mcp-<version>.jar libfoo.so
+```
+
 Loading the library also runs its `JNI_OnLoad`. unidbg runs the library's code
 in an emulator, but that is not a security sandbox, so be careful with malware.
 
@@ -82,7 +89,7 @@ If a call pauses or takes more than 30 seconds, its result arrives through
 
 ## Tools
 
-There are 53, all described in [Tools](docs/tools.md):
+There are 56, all described in [Tools](docs/tools.md):
 
 | Group | What you can do |
 |---|---|
@@ -91,9 +98,10 @@ There are 53, all described in [Tools](docs/tools.md):
 | Hooks | Log each call of a function, with its arguments and result, without pausing |
 | Tracing | Record executed instructions and memory accesses, as events or to a file |
 | Modules and symbols | List libraries, exports and native Java methods |
+| Java answers | See which Java methods the library called that unidbg cannot answer, and give them the device's values |
 | Memory and registers | Read, write, search and allocate memory; copy it to and from files; read and change registers |
 | Assembly | Disassemble, assemble and patch code |
-| Starting over | Save and restore the emulator's state, reset it, or switch to another library |
+| Starting over | Save and restore the emulator's state, reset it, or switch to another library or APK |
 
 ## Good to know
 
@@ -113,23 +121,27 @@ The full list is under [Limitations](docs/configuration.md#limitations).
 
 | Path | |
 |---|---|
-| `src/main/java/McpServer.java` | Startup: reads the configuration, loads the library, handles JNI arguments |
+| `src/main/java/McpServer.java` | Startup: reads the configuration, loads the library or APK, handles JNI arguments |
+| `src/main/java/JavaAnswers.java` | The answers to Java methods, for `set_java_answer` and `list_java_calls` |
+| `src/test/java/` | Unit tests that need no emulator: `./mvnw test` |
 | `src/main/java/com/github/unidbg/mcp/` | The MCP server and its tools |
 | `systemd/`, `slots/` | Service units and example slot configs |
 | `docs/` | The documentation |
 | `.opencode/skills/` | Agent skills for using, deploying, reviewing and changing the server; `.claude/skills/` links to them |
 
 The MCP server started as a copy of the one in unidbg, at commit `30911d7e`.
-This project now builds against unidbg `c0dcad30e1`. A number of bugs have been
+This project now builds against unidbg `b1371a6881`. A number of bugs have been
 fixed since. The fixes are marked `LOCAL UB-nn` in the code. Some are also in
-unidbg by now, such as [local connections only](https://github.com/zhkl0228/unidbg/pull/803)
-and [assembling at the right address](https://github.com/zhkl0228/unidbg/pull/804).
+unidbg by now, such as [local connections only](https://github.com/zhkl0228/unidbg/pull/803),
+[assembling at the right address](https://github.com/zhkl0228/unidbg/pull/804) and
+[running code patched after it ran](https://github.com/zhkl0228/unidbg/pull/806).
 
 `pom.xml` lists unidbg's dependencies one by one because the POMs that JitPack
 generates for it are invalid, and Maven would silently skip them.
 
-After a change, run the test script against a 64-bit library, once per backend.
-It starts its own servers and takes a minute or two:
+After a change, run the unit tests (`./mvnw test`) and the test script against a
+64-bit library, once per backend. The script starts its own servers and takes
+several minutes:
 
 ```bash
 P=.opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py
@@ -140,7 +152,8 @@ python3 $P target/unidbg-mcp.jar /path/to/libfoo.so --backend dynarmic
 It expects Java 21 in `/usr/lib/jvm/java-21-openjdk-amd64`; use `--java` for
 another path. The 32-bit and JNI tests need sample libraries from an unidbg
 checkout and are skipped without one (`--jna`). `arm64-v8a/libjnidispatch.so`
-from the same place also works as the 64-bit library.
+from the same place also works as the 64-bit library. The APK test needs
+`apk/with_resources.apk` from the same checkout (`--apk-sample`).
 
 ## Credits and license
 

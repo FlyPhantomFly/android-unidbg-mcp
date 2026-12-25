@@ -5,7 +5,7 @@ piece of Android code running on your computer. You don't need it to get started
 but it helps when something pauses, times out or gives a result you didn't
 expect.
 
-It describes version 1.11.0. To install the server, see
+It describes version 1.12.0. To install the server, see
 [Getting started](getting-started.md). For a list of every tool, see
 [Tools](tools.md).
 
@@ -70,16 +70,33 @@ starts a new emulator.
 When you run `java -jar unidbg-mcp-<version>.jar /path/to/libfoo.so`, the server:
 
 1. Checks that the file is a complete ARM library, sees whether it is 32-bit or
-   64-bit, and creates a matching emulator.
+   64-bit, and creates a matching emulator. With an APK (`UNIDBG_APK`), it reads
+   the package name, finds the library inside the APK, and names the process after
+   the package, as Android does.
 2. Loads your library, along with the Android system libraries it needs, such as
-   `libc.so`. These come with unidbg, in their Android 6.0 (API 23) versions.
+   `libc.so`. These come with unidbg, in their Android 6.0 (API 23) versions. With
+   an APK, the app's own libraries it needs come from the APK.
 3. Runs `JNI_OnLoad` if the library has one. Android does the same when an app
    loads a library, and many libraries use it to set themselves up.
 4. Starts listening on `127.0.0.1`, port 9239 unless you chose another.
 
 `JNI_OnLoad` sometimes fails because it wants a Java method that unidbg does not
-provide. The server prints a warning and starts anyway. You can still call
-functions, but any that depend on that setup may misbehave.
+provide. The server prints a warning, which names the method, and starts anyway.
+You can still call functions, but any that depend on that setup may misbehave.
+
+## Java that the library calls
+
+Native code reaches Java through JNI: it looks up a class and a method, and calls
+it. There is no real Java app here, so unidbg answers these calls itself. It has
+answers for common Android ones, such as the package manager, and with an APK it
+takes the package name, version and signatures from the APK. Any other call fails,
+and with it the native call that made it.
+
+The agent can then give that one method a fixed value with `set_java_answer`, and
+`list_java_calls` shows which calls had none. A call without an answer still fails:
+it never gets a made-up default, because the library would go on with it and the
+result would be wrong without any sign of it. The answers stay when the emulator is
+reset, as they describe the app, not one emulator.
 
 ## The life of a tool call
 
@@ -285,8 +302,8 @@ There are three ways to get back to a known state:
 - **A reset** starts from the beginning. `reset_emulator` loads the library again into
   a new emulator and runs `JNI_OnLoad` again. Breakpoints, hooks, patches and
   memory are gone.
-- **Another library**: `load_library` does the same with a different file. If that
-  fails, you keep the emulator you had.
+- **Another library**: `load_library` does the same with a different file, or a
+  library from an APK. If that fails, you keep the emulator you had.
 
 A snapshot covers what is inside the emulated memory. unidbg keeps some things outside
 it: Java objects, open files and signal handlers. If the code you study depends on
@@ -357,7 +374,8 @@ function you already understand takes too long. See
 
 **It is not a phone.** There is no app, no screen and no complete Java
 environment. A library that asks for something unidbg does not provide will fail,
-or take a different path than it would on a device. Treat results as "this is what
+or take a different path than it would on a device. Answers you give to Java
+methods are fixed values, not the app's code. Treat results as "this is what
 the code did in the emulator", and check important ones on real hardware.
 
 **It is not a sandbox.** Emulated code has not been locked away from your

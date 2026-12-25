@@ -8,6 +8,7 @@ You can ask your agent for any of these in your own words. The tool calls show
 what should happen.
 
 - [Call a native Java method](#call-a-native-java-method)
+- [Answer a Java method](#answer-a-java-method)
 - [Call a function that has no name](#call-a-function-that-has-no-name)
 - [Read what a function writes to a buffer](#read-what-a-function-writes-to-a-buffer)
 - [Change a value halfway through](#change-a-value-halfway-through)
@@ -50,8 +51,49 @@ a `String` and a `byte[]` would get
 `["env", "jclass:com/example/Foo", "js:hello", "jb:48656c6c6f"]`.
 
 The method may call back into Java. unidbg provides many common Java methods, but
-not those of the app itself. If one is missing, the call returns `Call FAILED`, and
-the server log names the method.
+not those of the app itself. If one is missing, the call returns `Call FAILED` with
+the method's signature. [Answer a Java method](#answer-a-java-method) shows what
+to do then.
+
+## Answer a Java method
+
+`libjnidispatch.so` asks Java for `System.getProperty("file.encoding")` in its
+`JNI_OnLoad`. unidbg has no answer, so loading prints a warning, and
+`list_java_calls` shows the method:
+
+```
+list_java_calls {}
+  1 Java method(s) or field(s) without an answer since this emulator started (each failed the call):
+    java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;  x1  last first argument: file.encoding
+  [...]
+```
+
+Find out what the phone returns, for example with Frida:
+
+```js
+Java.perform(() => console.log(Java.use("java.lang.System").getProperty("file.encoding")));
+```
+
+Give that value, for this first argument only, and run `JNI_OnLoad` again with
+`reset_emulator`:
+
+```
+set_java_answer { signature: "java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;",
+                  value: "UTF-8", first_arg: "file.encoding" }
+  Answer set: [...] when the first argument is file.encoding -> UTF-8
+
+reset_emulator {}
+  loaded [...]/libjnidispatch.so at 0x12000000 (size 0x30000)
+```
+
+There is no warning now. Repeat for the next method that `list_java_calls` shows,
+one at a time: each answer may lead the code somewhere new. Answer only what is
+asked, with the device's value. A guessed value changes the result without any
+sign that it did.
+
+For a library of an app, load it with its APK first (see
+[Switch to another library](#switch-to-another-library)). unidbg then answers
+the package name, version and signature itself.
 
 ## Call a function that has no name
 
@@ -334,6 +376,17 @@ load_library { path: "/home/you/app/lib/arm64-v8a/libbar.so" }
 Look up addresses again with `list_modules` before you use them. If the reply
 contains a `WARNING`, part of the library's own setup did not run.
 
+If the library belongs to an app, give its APK as well. `path` can then be just
+the library's name:
+
+```
+load_library { apk: "/home/you/app.apk", path: "libbar.so" }
+  loaded libbar.so from APK /home/you/app.apk (package com.example.app, version 2.1) at 0x12000000 (size 0x30000)
+```
+
+`reset_emulator` keeps the APK; `load_library` without `apk` drops it.
+[Loading from an APK](tools.md#loading-from-an-apk) has the details.
+
 Everyone connected to this server is switched too. To keep both libraries open, run
 two servers on different ports.
 
@@ -350,7 +403,9 @@ does the same on a phone, compare the two:
    Move the breakpoint until you find the first difference.
 
 Common reasons for a difference are the time, random numbers, a value that Java
-code set earlier, a failed `JNI_OnLoad`, or code that detects the emulator.
+code set earlier, a failed `JNI_OnLoad`, or code that detects the emulator. Check
+`list_java_calls` too: each answer you set should be the device's value, and one
+that is never used is not needed.
 
 Compare offsets, never full addresses, and make sure both sides use exactly the
 same file. `sha256sum libfoo.so` tells you.

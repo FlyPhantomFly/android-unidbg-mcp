@@ -20,8 +20,9 @@ Or use environment variables. If you set both, the command line wins.
 
 | Argument | Variable | Default | Meaning |
 |---|---|---|---|
-| 1st | `UNIDBG_LIB` | none | The library to load |
+| 1st | `UNIDBG_LIB` | none | The library to load: an absolute path, or with `UNIDBG_APK` also the name of a library inside the APK, such as `libfoo.so` |
 | 2nd | `UNIDBG_PORT` | `9239` | The port to listen on |
+| | `UNIDBG_APK` | none | The app's APK, an absolute path. unidbg then answers package name, version and signatures from it and loads the app's libraries from it, see [Loading from an APK](tools.md#loading-from-an-apk) |
 | | `UNIDBG_BACKEND` | `unicorn2` | `unicorn2` or `dynarmic`, see [Choosing a backend](#choosing-a-backend) |
 | | `UNIDBG_TRACE_DIR` | temporary directory | Where `trace_to_file` and `save_memory` put their files, and the only place `load_memory` reads from. Created if missing |
 
@@ -33,6 +34,12 @@ UNIDBG_BACKEND=dynarmic java -jar unidbg-mcp-<version>.jar /path/to/libfoo.so
 
 The server detects by itself whether the library is 32-bit or 64-bit.
 
+With an APK:
+
+```bash
+UNIDBG_APK=/path/to/app.apk java -jar unidbg-mcp-<version>.jar libfoo.so
+```
+
 Without a library it still starts, but there is nothing to call, not even
 `libc.so`, until the agent loads one with `load_library`.
 
@@ -41,8 +48,8 @@ back to the one configured here. To work on several at once, run several servers
 different ports. The
 [service guide](unidbg-mcp-setup.md) shows how to manage several.
 
-If the library, port number or backend is not valid, the server exits with code 2
-and prints the reason.
+If the library, APK, port number or backend is not valid, the server exits with
+code 2 and prints the reason.
 
 ## Connecting a client
 
@@ -118,7 +125,9 @@ These apply to both backends unless noted.
 **Java**
 
 - Java methods that unidbg does not implement make the call fail. If `JNI_OnLoad`
-  needs one, the server prints a warning and starts anyway.
+  needs one, the server prints a warning and starts anyway. `set_java_answer`
+  gives such a method a fixed value; see [Java answers](tools.md#java-answers).
+- Answers are fixed values. They cannot run code or keep state between calls.
 
 **Threads**
 
@@ -175,14 +184,14 @@ This is only for people who change unidbg itself. You can run the server from an
 unidbg source tree, without the jar. These commands assume that unidbg is in
 `~/github/unidbg` and this repo in `~/github/android-unidbg-mcp`.
 
-The server is written for unidbg commit `c0dcad30e1`, so base your changes on that
+The server is written for unidbg commit `b1371a6881`, so base your changes on that
 one. With older or newer versions, it may not compile.
 
 Build unidbg once:
 
 ```bash
 cd ~/github/unidbg
-git checkout c0dcad30e1   # or your own branch, based on it
+git checkout b1371a6881   # or your own branch, based on it
 ./mvnw install -DskipTests -Dgpg.skip=true
 ```
 
@@ -191,7 +200,7 @@ Copy the server into it, and compile:
 ```bash
 cd ~/github/android-unidbg-mcp
 cp -r src/main/java/com/github/unidbg/mcp ~/github/unidbg/unidbg-api/src/main/java/com/github/unidbg/
-cp src/main/java/McpServer.java ~/github/unidbg/unidbg-android/src/test/java/
+cp src/main/java/McpServer.java src/main/java/JavaAnswers.java ~/github/unidbg/unidbg-android/src/test/java/
 
 cd ~/github/unidbg/unidbg-android
 ../mvnw test-compile -Dmaven.test.skip=false
