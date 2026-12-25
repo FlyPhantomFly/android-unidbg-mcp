@@ -155,6 +155,17 @@ checkout and are skipped without one (`--jna`). `arm64-v8a/libjnidispatch.so`
 from the same place also works as the 64-bit library. The APK test needs
 `apk/with_resources.apk` from the same checkout (`--apk-sample`).
 
+## Community
+
+<p align="center">
+  <a href="https://t.me/+WeB9czfzI54zNWY5">
+    <img src="https://img.shields.io/badge/Telegram-Reverse%20Engineering%20Discussion-2CA5E0?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram: Reverse Engineering Discussion" />
+  </a><br />
+  <a href="https://t.me/Fly_Phantom_Fly">
+    <img src="https://img.shields.io/badge/Telegram-%40Fly__Phantom__Fly-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram: @Fly_Phantom_Fly" />
+  </a>
+</p>
+
 ## Credits and license
 
 unidbg and the original MCP server are by
