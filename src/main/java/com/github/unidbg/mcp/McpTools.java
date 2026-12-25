@@ -73,7 +73,6 @@ import java.util.concurrent.Callable;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongFunction;
-import java.util.function.LongPredicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -118,6 +117,22 @@ public class McpTools {
     private Consumer<List<Long>> beforeCall = numbers -> {};
     private Function<String, Object> extraArgs = arg -> null;
     private LongFunction<String> describeResult = value -> null;
+    private Function<String, String> failureHint = failure -> null;
+
+    /** LOCAL EXTENSION: lets the host add advice to a failed call, such as how to answer a Java method; returns null for none. */
+    public void setFailureHint(Function<String, String> hint) {
+        failureHint = hint;
+    }
+
+    private String hintFor(Throwable failure) {
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            String hint = failureHint.apply(String.valueOf(t.getMessage()));
+            if (hint != null) {
+                return hint + '\n';
+            }
+        }
+        return "";
+    }
 
     /**
      * LOCAL EXTENSION: lets the host add call argument forms that need more than the emulator, such as JNI handles.
@@ -150,6 +165,7 @@ public class McpTools {
         tools.customTools.addAll(customTools);
         tools.hostTools.putAll(hostTools);
         tools.setCallExtension(extraArgHelp, beforeCall, extraArgs, describeResult);
+        tools.failureHint = failureHint;
         tools.calling = true; // until loadEnded: initialisers and JNI_OnLoad can hang like any call
         return tools;
     }
@@ -180,6 +196,11 @@ public class McpTools {
     public void addHostTool(String name, String description, Map<String, String> params, Function<JSONObject, String> body) {
         JSONObject[] schemas = params.entrySet().stream().map(p -> param(p.getKey(), "string", p.getValue())).toArray(JSONObject[]::new);
         hostTools.put(name, new HostTool(toolSchema(name, description, schemas), body));
+    }
+
+    /** LOCAL EXTENSION */
+    boolean hasHostTool(String name) {
+        return hostTools.containsKey(name);
     }
 
     String getExtraArgHelp() {
@@ -349,8 +370,10 @@ public class McpTools {
             tools.add(toolSchema("reset_emulator", "Start afresh: load the current library again, from disk, into a new emulator. Discards breakpoints, patches, memory and Java objects. " +
                     "Frees locks that a stopped call left behind. Not while a call is paused."));
             tools.add(toolSchema("load_library", "Load another library into a new emulator and discard the current one, as reset_emulator does. If loading fails, nothing changes. " +
-                            "32 or 64-bit is detected. Runs the library's initialisers and JNI_OnLoad.",
-                    param("path", "string", "Absolute path of the .so file on the server's machine")));
+                            "32 or 64-bit is detected. Runs the library's initialisers and JNI_OnLoad. With apk, unidbg answers package name, version and " +
+                            "signatures from the APK, serves its assets, and loads the app's own libraries that this one needs from it.",
+                    param("path", "string", "Absolute path of the .so file on the server's machine, or with apk the name of a library inside it, such as libfoo.so"),
+                    param("apk", "string", "Optional. Absolute path of the app's APK. reset_emulator keeps it; load_library without it drops it.")));
         }
 
         if (emulator.getFamily() == Family.iOS) {
@@ -567,6 +590,15 @@ public class McpTools {
                     }
                     return super.iterator();
                 }
+
+                /** Since unidbg b1371a6881 each round of the scheduler goes over a copy, which is made with this. */
+                @Override
+                public Object[] toArray() {
+                    if (calling && isDeadlock(this)) {
+                        throw new Deadlock();
+                    }
+                    return super.toArray();
+                }
             });
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException(e);
@@ -609,65 +641,23 @@ public class McpTools {
     }
 
     /**
-     * LOCAL UB-02: backends keep running code they have already translated, so changes to it are missed. Drop the
-     * translations in [begin, end). The unidbg backends do this themselves when a breakpoint or hook is added.
+     * Backends keep running code they have already translated: drop the translations in [begin, end). Since unidbg
+     * a8147f6c every backend does it in removeJitCodeCache, and writes go under Dynarmic's breakpoints, which stay
+     * (UB-02, UB-19 and UB-20 were local fixes until then).
      */
     private void codeChanged(long begin, long end) {
         for (MemoryMap map : emulator.getMemory().getMemoryMap()) {
             long from = Math.max(begin, map.base);
             long to = Math.min(end, map.base + map.size);
             if (from < to && (map.prot & UnicornConst.UC_PROT_EXEC) != 0) {
-                if (isDynarmic()) {
-                    callDynarmic("invalidateCode", new Class<?>[]{long.class, int.class}, from, (int) (to - from));
-                } else {
-                    emulator.getBackend().removeJitCodeCache(from, to);
-                }
+                emulator.getBackend().removeJitCodeCache(from, to);
             }
         }
     }
 
-    /**
-     * LOCAL UB-20: Dynarmic puts a trap instruction in place of the code under a breakpoint and restores that code when the
-     * breakpoint is removed, which would undo a write: lift the breakpoints in the way and set them again.
-     */
     private void writeCode(long address, byte[] data) {
-        Map<Long, BreakPoint> lifted = isDynarmic() ? liftBreakPoints(at -> at < address + data.length && at + 4 > address) : Collections.emptyMap();
-        try {
-            emulator.getBackend().mem_write(address, data);
-            codeChanged(address, address + data.length);
-        } finally {
-            setAgain(lifted);
-        }
-    }
-
-    private Map<Long, BreakPoint> liftBreakPoints(LongPredicate which) {
-        Debugger debugger = emulator.attach();
-        Map<Long, BreakPoint> lifted = new LinkedHashMap<>();
-        debugger.getBreakPoints().forEach((at, breakPoint) -> {
-            if (which.test(at)) {
-                lifted.put(at, breakPoint);
-            }
-        });
-        lifted.keySet().forEach(debugger::removeBreakPoint);
-        return lifted;
-    }
-
-    private void setAgain(Map<Long, BreakPoint> lifted) {
-        lifted.forEach((at, old) -> {
-            BreakPoint breakPoint = emulator.attach().addBreakPoint(old.isThumb() ? at | 1 : at, old.getCallback());
-            breakPoint.setTemporary(old.isTemporary());
-            if (stepBreakPoints.get(at) == old) {
-                stepBreakPoints.put(at, breakPoint);
-            }
-            breakPointAdded(at);
-        });
-    }
-
-    /** LOCAL UB-19: adding a second breakpoint at an address leaves one behind on Dynarmic that cannot be removed. */
-    private void replaceBreakPoint(long address) {
-        if (isDynarmic()) {
-            emulator.attach().removeBreakPoint(codeAddress(address));
-        }
+        emulator.getBackend().mem_write(address, data);
+        codeChanged(address, address + data.length);
     }
 
     void breakPointAdded(long address) {
@@ -790,7 +780,6 @@ public class McpTools {
         Debugger debugger = emulator.attach();
         BreakPoint existing = debugger.getBreakPoints().get(code);
         if (existing == null || hooks.isOwn(existing)) {
-            replaceBreakPoint(code);
             // Not temporary: that would remove it at the first hit, also when we go on.
             BreakPoint breakPoint = debugger.addBreakPoint(address, (emulator, at) -> {
                 if (skipRepeatedHit(emulator, at)) {
@@ -893,8 +882,8 @@ public class McpTools {
             case "list_allocations": return listAllocations();
             case "save_snapshot": return saveSnapshot();
             case "restore_snapshot": return restoreSnapshot();
-            case "reset_emulator": return server.switchTarget(null);
-            case "load_library": return server.switchTarget(args.getString("path"));
+            case "reset_emulator": return server.switchTarget(null, null);
+            case "load_library": return server.switchTarget(args.getString("path"), args.getString("apk"));
             case "inspect_objc_msg": return inspectObjcMsg();
             case "get_objc_class_name": return getObjcClassName(args);
             case "dump_objc_class": return dumpObjcClass(args);
@@ -902,7 +891,11 @@ public class McpTools {
             default:
                 HostTool hostTool = hostTools.get(name);
                 if (hostTool != null) {
-                    return textResult(hostTool.body.apply(args));
+                    try {
+                        return textResult(hostTool.body.apply(args));
+                    } catch (IllegalArgumentException e) { // LOCAL EXTENSION: the host refuses the arguments
+                        return errorResult(e.getMessage());
+                    }
                 }
                 for (CustomTool ct : customTools) {
                     if (ct.name.equals(name)) {
@@ -1037,15 +1030,12 @@ public class McpTools {
         }
         JSONObject error = checkRange(address, size);
         if (error != null) return error;
-        Map<Long, BreakPoint> lifted = isDynarmic() ? liftBreakPoints(at -> at < address + size && at + 4 > address) : Collections.emptyMap();
         try {
             return textResult(MemoryFile.save(this::readParts, address, (int) size, args.getString("file_name")));
         } catch (FileAlreadyExistsException e) {
             return errorResult("Failed to save memory: " + e.getMessage() + " exists already. Choose another file_name.");
         } catch (Exception e) {
             return errorResult("Failed to save memory: " + exMsg(e));
-        } finally {
-            setAgain(lifted);
         }
     }
 
@@ -1542,7 +1532,6 @@ public class McpTools {
         try {
             JSONObject kept = keepPermanent(address, temporary);
             if (kept != null) return kept;
-            replaceBreakPoint(address);
             BreakPoint bp = emulator.attach().addBreakPoint(address, this::breakPointHit);
             breakPointAdded(address);
             if (temporary) {
@@ -1569,7 +1558,6 @@ public class McpTools {
             if (existing != null) {
                 JSONObject kept = keepPermanent(existing.getAddress(), temporary);
                 if (kept != null) return kept;
-                replaceBreakPoint(existing.getAddress());
             }
             BreakPoint bp = debugger.addBreakPoint(module, symbolName, this::breakPointHit);
             if (bp == null) {
@@ -1607,7 +1595,6 @@ public class McpTools {
             if (unmapped != null) return unmapped;
             JSONObject kept = keepPermanent(module.base + offset, temporary);
             if (kept != null) return kept;
-            replaceBreakPoint(module.base + offset);
             BreakPoint bp = emulator.attach().addBreakPoint(module, offset, this::breakPointHit);
             breakPointAdded(module.base + offset);
             if (temporary) {
@@ -2538,7 +2525,7 @@ public class McpTools {
                 RuntimeException failure = server.takeEmulateFailure();
                 return errorResult("Call FAILED: the emulated code raised an exception at 0x" + Long.toHexString(readPc()) +
                         ", for example a bad memory access or an unimplemented JNI function. " + (failure == null ? "" : exMsg(failure) + ". ") +
-                        "The server log has the details.");
+                        "The server log has the details.\n" + hintFor(failure));
             }
             hooks.callEnded(true);
             if (returnType != null) {
@@ -2592,6 +2579,7 @@ public class McpTools {
             if (cause != null) {
                 sb.append("Caused by: ").append(cause.getClass().getName()).append(": ").append(cause.getMessage() != null ? cause.getMessage() : cause.getClass().getName()).append('\n');
             }
+            sb.append(hintFor(e));
             return errorResult(sb.toString());
         } finally {
             stopTraces();
@@ -3052,12 +3040,11 @@ public class McpTools {
             return errorResult("A call is paused. End it with continue_execution or stop_execution first.");
         }
         try {
-            Snapshot[] saved = new Snapshot[1];
-            withoutBreakPoints(() -> saved[0] = new Snapshot(emulator));
+            Snapshot saved = new Snapshot(emulator); // reads hide Dynarmic's breakpoints, and writes go under them
             if (snapshot != null) {
                 snapshot.close();
             }
-            snapshot = saved[0];
+            snapshot = saved;
             snapshotBlocks = new LinkedHashMap<>(allocatedBlocks);
             return textResult("Saved " + (snapshot.size() >> 10) + " KiB in " + snapshot.count() + " mappings. restore_snapshot goes back to this point.");
         } catch (OutOfMemoryError e) {
@@ -3080,23 +3067,12 @@ public class McpTools {
             return errorResult("Cannot restore the snapshot: " + exMsg(e) + ". Nothing was changed.");
         }
         try {
-            String[] undone = new String[1];
-            withoutBreakPoints(() -> undone[0] = snapshot.restore(this::codeChanged));
+            String undone = snapshot.restore(this::codeChanged);
             allocatedBlocks.clear();
             allocatedBlocks.putAll(snapshotBlocks);
-            return textResult("Restored: " + undone[0] + " undone. Breakpoints were kept.");
+            return textResult("Restored: " + undone + " undone. Breakpoints were kept.");
         } catch (RuntimeException e) {
             return errorResult("Restoring failed halfway: " + exMsg(e) + ". The state is unreliable now: use reset_emulator.");
-        }
-    }
-
-    /** LOCAL UB-20: Dynarmic's breakpoints are instructions in the code. */
-    private void withoutBreakPoints(Runnable body) {
-        Map<Long, BreakPoint> lifted = isDynarmic() ? liftBreakPoints(address -> true) : Collections.emptyMap();
-        try {
-            body.run();
-        } finally {
-            setAgain(lifted);
         }
     }
 

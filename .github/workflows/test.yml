@@ -46,15 +46,17 @@ jobs:
             fi
           done
           exit 1
-      - name: Build
-        run: ./mvnw -B -ntp -DskipTests clean package
-      - name: Fetch unidbg's sample libraries
+      - name: Build and unit tests
+        run: ./mvnw -B -ntp clean package
+      - name: Fetch unidbg's sample libraries and APK
         run: |
           pin=$(sed -n 's:.*<unidbg.version>\(.*\)</unidbg.version>.*:\1:p' pom.xml)
+          base="https://raw.githubusercontent.com/zhkl0228/unidbg/$pin/unidbg-android/src/test/resources"
           for abi in arm64-v8a armeabi-v7a; do
-            curl -fsSL --retry 3 --create-dirs -o "libs/$abi/libjnidispatch.so" \
-              "https://raw.githubusercontent.com/zhkl0228/unidbg/$pin/unidbg-android/src/test/resources/example_binaries/$abi/libjnidispatch.so"
+            curl -fsSL --retry 3 --create-dirs -o "libs/$abi/libjnidispatch.so" "$base/example_binaries/$abi/libjnidispatch.so"
           done
+          # the probe builds APKs from its manifest; it looks for it beside the libs directory
+          curl -fsSL --retry 3 --create-dirs -o apk/with_resources.apk "$base/apk/with_resources.apk"
       - name: Probe
         run: >
           python3 .opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py

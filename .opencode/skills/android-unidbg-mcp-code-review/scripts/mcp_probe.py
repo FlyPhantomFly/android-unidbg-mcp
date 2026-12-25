@@ -80,7 +80,7 @@ class Server:
 
 def catalog(s):
     n = len(s.rpc("tools/list")["result"]["tools"])
-    return n == 53, f"{n} tools (README says 53)"
+    return n == 56, f"{n} tools (README says 56)"
 
 
 def call(s):
@@ -1695,6 +1695,88 @@ def memory_file_dir(a):
     return all(seen.values()), f"200 MiB there and back in {took:.1f} s, wrong: {[k for k, v in seen.items() if not v]}"
 
 
+GET_PROPERTY = "java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;"
+
+
+def java_answers(s):
+    """JNA's JNI_OnLoad asks System.getProperty("file.encoding"), which unidbg does not answer: listed, then answered by set_java_answer."""
+    seen = {}
+    calls = s.tool("list_java_calls")
+    seen["listed"] = GET_PROPERTY in calls and "last first argument: file.encoding" in calls and "No answers set" in calls
+    seen["warned"] = "set_java_answer can supply" in s.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "probe", "version": "1"}})["result"]["instructions"]
+    refused = [s.tool("set_java_answer", signature=sig, value=v) for sig, v in [
+        ("bad", "x"), ("java.lang.System->getProperty(Ljava/lang/String;)Ljava/lang/String;", "x"), ("a/B->c()I", "abc"), ("a/B->c()I", "0x100000000"),
+        ("a/B->c()Z", "1"), ("a/B->c()V", "x"), ("a/B-><init>()V", "x"), ("a/B->c()[B", "jb:zz"), ("a/B->c()Lx/Y;", "text"), ("a/B->f:V", "void"), ("a/B->c()Q", "1")]]
+    seen["refused"] = all(r and "Answer set" not in r for r in refused)
+    seen["first_arg needs arguments"] = "first_arg" in (s.tool("set_java_answer", signature="a/B->c()I", value="1", first_arg="x") or "")
+    # An answer for another key does not apply
+    s.tool("set_java_answer", signature=GET_PROPERTY, value="UTF-8", first_arg="other.key")
+    s.tool("reset_emulator", 30)
+    seen["other key not used"] = GET_PROPERTY in s.tool("list_java_calls")
+    r = s.tool("set_java_answer", signature=GET_PROPERTY, value="UTF-8", first_arg="file.encoding")
+    seen["set"] = r is not None and "Answer set" in r
+    seen["replaced"] = "replaced" in (s.tool("set_java_answer", signature=GET_PROPERTY, value="UTF-8", first_arg="file.encoding") or "")
+    reset = s.tool("reset_emulator", 30) or ""
+    calls = s.tool("list_java_calls")
+    seen["answered"] = "JNI_OnLoad failed" not in reset and "No Java call went unanswered" in calls and "file.encoding -> UTF-8  used 1 time" in calls
+    seen["kept by load_library"] = "file.encoding -> UTF-8" in ((s.tool("load_library", 30, path=s.lib) or "") and s.tool("list_java_calls"))
+    seen["removed"] = "Removed" in (s.tool("remove_java_answer", signature=GET_PROPERTY, first_arg="file.encoding") or "") and \
+        "No such answer" in (s.tool("remove_java_answer", signature=GET_PROPERTY, first_arg="file.encoding") or "")
+    # Without first_arg the answer is for every call
+    s.tool("set_java_answer", signature=GET_PROPERTY, value="UTF-8")
+    seen["any argument"] = "JNI_OnLoad failed" not in (s.tool("reset_emulator", 30) or "")
+    seen["all removed"] = "Removed all 2" in (s.tool("remove_java_answer", signature="all") or "") and "No answers set" in s.tool("list_java_calls")
+    s.tool("reset_emulator", 30)
+    return all(seen.values()), f"wrong: {[k for k, v in seen.items() if not v]}"
+
+
+def make_apk(path, sample, libs):
+    """An APK with the manifest of unidbg's sample and the given libraries: {"arm64-v8a": file, ...}."""
+    import zipfile
+    with zipfile.ZipFile(sample) as src, zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as dst:
+        for item in src.infolist():
+            dst.writestr(item, src.read(item))
+        for abi, lib in libs.items():
+            dst.write(lib, f"lib/{abi}/libjnidispatch.so")
+
+
+def apk(a):
+    """load_library and UNIDBG_APK with an APK: package and version from it, the library found in it, 32 or 64-bit by the ABI it is in."""
+    if not os.path.exists(a.apk_sample):
+        return True, f"SKIP: no {a.apk_sample}"
+    jna = lambda abi: os.path.join(os.path.abspath(os.path.expanduser(a.jna)), abi, "libjnidispatch.so")
+    seen = {}
+    with tempfile.TemporaryDirectory() as d:
+        # unidbg takes any APK in the same directory with the same package and version for a split of it
+        for sub in ("a", "b", "c"):
+            os.mkdir(os.path.join(d, sub))
+        both, only32, none = (os.path.join(d, sub, n) for sub, n in (("a", "both.apk"), ("b", "only32.apk"), ("c", "none.apk")))
+        make_apk(both, a.apk_sample, {"arm64-v8a": jna("arm64-v8a"), "armeabi-v7a": jna("armeabi-v7a")})
+        make_apk(only32, a.apk_sample, {"armeabi-v7a": jna("armeabi-v7a")})
+        make_apk(none, a.apk_sample, {})
+        with Server(argparse.Namespace(**{**vars(a), "lib": jna("arm64-v8a")})) as s:
+            r = s.tool("load_library", 30, apk=both, path="libjnidispatch.so") or ""
+            seen["64-bit from APK"] = "from APK" in r and "package com.github.unidbg.resources, version 9.8" in r and "ARM64" in s.tool("check_connection")
+            seen["process name"] = "com.github.unidbg.resources |" in s.tool("check_connection")
+            seen["call"] = "0x2a" in (s.atol() or "")
+            seen["reset keeps APK"] = "from APK" in (s.tool("reset_emulator", 30) or "")
+            seen["name forms"] = all("from APK" in (s.tool("load_library", 30, apk=both, path=p) or "") for p in ("jnidispatch", "lib/arm64-v8a/libjnidispatch.so"))
+            r = s.tool("load_library", 30, apk=only32, path="libjnidispatch.so") or ""
+            seen["32-bit from APK"] = "from APK" in r and "ARM32" in s.tool("check_connection") and "0x2a" in (s.atol() or "")
+            seen["file with APK"] = "from APK" in (s.tool("load_library", 30, apk=both, path=jna("arm64-v8a")) or "")
+            refused = [s.tool("load_library", 30, **args) or "" for args in (
+                dict(apk=none, path="libjnidispatch.so"), dict(path="libjnidispatch.so"), dict(apk="relative.apk", path="libjnidispatch.so"),
+                dict(apk=os.path.join(d, "missing.apk"), path="libjnidispatch.so"), dict(apk=a.jar, path="libjnidispatch.so"), dict(apk=a.lib, path="libjnidispatch.so"), dict(apk=both, path="libnone.so"),
+                dict(apk=both, path="libjnidispatch"), dict(apk=both, path=""))]
+            seen["refused"] = all("Loading failed" in r and "unchanged" in r for r in refused)
+            seen["still works"] = "from APK" in s.tool("check_connection") or "0x2a" in (s.atol() or "")
+            seen["without APK again"] = "from APK" not in (s.tool("load_library", 30, path=jna("arm64-v8a")) or "x from APK") and \
+                "from APK" not in (s.tool("reset_emulator", 30) or "x from APK")
+        with Server(argparse.Namespace(**{**vars(a), "lib": "libjnidispatch.so", "env": {"UNIDBG_APK": only32}})) as s:
+            seen["UNIDBG_APK"] = "ARM32" in s.tool("check_connection") and "0x2a" in (s.atol() or "")
+    return all(seen.values()), f"wrong: {[k for k, v in seen.items() if not v]}"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("jar"); ap.add_argument("lib")
@@ -1703,26 +1785,28 @@ def main():
     ap.add_argument("--skip-pipe", action="store_true", help="skip the slowest case")
     ap.add_argument("--jna", default="~/github/unidbg/unidbg-android/src/test/resources/example_binaries",
                     help="upstream example_binaries directory with {arm64-v8a,armeabi-v7a}/libjnidispatch.so")
+    ap.add_argument("--apk-sample", help="unidbg's apk/with_resources.apk; default: beside the --jna directory")
     ap.add_argument("--only", help="comma-separated case names")
     ap.add_argument("--jobs", type=int, default=8)
     a = ap.parse_args()
     a.jar, a.lib = os.path.abspath(a.jar), os.path.abspath(a.lib)
+    a.apk_sample = os.path.abspath(os.path.expanduser(a.apk_sample or os.path.join(a.jna, "..", "apk", "with_resources.apk")))
     cases = [catalog, call, loopback_only, web_origin, assemble_address, step_out_late, slow_tool, memory_edges, odd_values, unknown_params, call_data, patch_after_run, breakpoint_twice, patch_breakpoint, busy_pauses,
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
              wide_search, leftover_stop, late_resume, stop_call, memory_trace, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
              protocol, mcp_endpoint, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
              lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr,
-             reset, load_other, reset_busy, snapshot, snapshot_speed, hooks, hooks_busy, hook_speed, memory_file]
+             reset, load_other, reset_busy, snapshot, snapshot_speed, hooks, hooks_busy, hook_speed, memory_file, java_answers]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 
     jna = lambda abi: os.path.join(os.path.abspath(os.path.expanduser(a.jna)), abi, "libjnidispatch.so")
     jobs = [(c.__name__, c, a.lib) for c in cases]
-    jobs += [("bad_config", bad_config, None), ("snapshot_memory", snapshot_memory, None), ("memory_file_dir", memory_file_dir, None), ("arm32", arm32, jna("armeabi-v7a")),
+    jobs += [("bad_config", bad_config, None), ("snapshot_memory", snapshot_memory, None), ("memory_file_dir", memory_file_dir, None), ("apk", apk, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
     jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, memory_trace, jni_natives, trace_file, temporary_over_permanent, pointer_depth,
-                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, hooks, hooks_busy, memory_file)]
+                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, hooks, hooks_busy, memory_file, java_answers)]
     jobs.append(("load_hangs", load_hangs, jna("arm64-v8a")))
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]
 

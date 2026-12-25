@@ -10,18 +10,20 @@ import com.github.unidbg.linux.android.AndroidResolver;
 import com.github.unidbg.linux.android.dvm.BaseVM;
 import com.github.unidbg.linux.android.dvm.DalvikModule;
 import com.github.unidbg.linux.android.dvm.VM;
+import com.github.unidbg.linux.android.dvm.apk.ApkFactory;
 
 import java.io.File;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import com.alibaba.fastjson.JSONObject;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.function.Consumer;
-import com.github.unidbg.linux.android.dvm.AbstractJni;
 import com.github.unidbg.linux.android.dvm.DvmClass;
 import com.github.unidbg.linux.android.dvm.DvmObject;
 import com.github.unidbg.linux.android.dvm.StringObject;
@@ -31,7 +33,10 @@ import org.apache.commons.codec.DecoderException;
 import org.apache.commons.codec.binary.Hex;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.RandomAccessFile;
+import java.nio.channels.FileChannel;
+import java.nio.file.StandardOpenOption;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
@@ -39,43 +44,46 @@ public class McpServer {
 
     /** Checks the file, because unidbg loads one that is cut off or made for another processor without an error. */
     private static boolean is64Bit(File library) throws IOException {
-        try (RandomAccessFile file = new RandomAccessFile(library, "r")) {
-            byte[] bytes = new byte[64];
-            int length = file.read(bytes);
-            if (length < 5 || bytes[0] != 0x7f || bytes[1] != 'E' || bytes[2] != 'L' || bytes[3] != 'F') {
-                throw new IOException("not an ELF file: " + library);
-            }
-            boolean is64Bit = bytes[4] == 2; // EI_CLASS: 1 = 32-bit, 2 = 64-bit
-            if (length < bytes.length) {
-                throw new IOException("the file is cut off: " + library);
-            }
-            ByteBuffer header = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
-            int machine = header.getShort(18);
-            if (machine != (is64Bit ? 183 : 40)) { // EM_AARCH64, EM_ARM
-                throw new IOException("not an ARM library: " + library);
-            }
-            long table = is64Bit ? header.getLong(32) : header.getInt(28) & 0xffffffffL;
-            int entrySize = header.getShort(is64Bit ? 54 : 42) & 0xffff, entries = header.getShort(is64Bit ? 56 : 44) & 0xffff;
-            byte[] entry = new byte[is64Bit ? 56 : 32];
-            for (int k = 0; k < entries; k++) {
-                long at = table + (long) k * entrySize;
-                if (at < 0 || at + entry.length > file.length()) {
-                    throw new IOException("the file is cut off: " + library);
-                }
-                file.seek(at);
-                file.readFully(entry);
-                ByteBuffer segment = ByteBuffer.wrap(entry).order(ByteOrder.LITTLE_ENDIAN);
-                long offset = is64Bit ? segment.getLong(8) : segment.getInt(4) & 0xffffffffL;
-                long size = is64Bit ? segment.getLong(32) : segment.getInt(16) & 0xffffffffL;
-                if (segment.getInt(0) == 1 && (offset < 0 || size < 0 || offset + size > file.length())) { // PT_LOAD
-                    throw new IOException("the file is cut off: " + library);
-                }
-            }
-            return is64Bit;
+        try (FileChannel channel = FileChannel.open(library.toPath(), StandardOpenOption.READ)) {
+            return is64Bit(channel.map(FileChannel.MapMode.READ_ONLY, 0, channel.size()), library.toString());
         }
     }
 
-    private static AndroidEmulator boot(boolean is64Bit) {
+    /** The same check for a library that is not a file of its own, such as one inside an APK. */
+    static boolean is64Bit(ByteBuffer elf, String name) throws IOException {
+        ByteBuffer file = elf.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+        long length = file.limit();
+        if (length < 5 || file.get(0) != 0x7f || file.get(1) != 'E' || file.get(2) != 'L' || file.get(3) != 'F') {
+            throw new IOException("not an ELF file: " + name);
+        }
+        boolean is64Bit = file.get(4) == 2; // EI_CLASS: 1 = 32-bit, 2 = 64-bit
+        if (length < 64) {
+            throw new IOException("the file is cut off: " + name);
+        }
+        int machine = file.getShort(18);
+        if (machine != (is64Bit ? 183 : 40)) { // EM_AARCH64, EM_ARM
+            throw new IOException("not an ARM library: " + name);
+        }
+        long table = is64Bit ? file.getLong(32) : file.getInt(28) & 0xffffffffL;
+        int entrySize = file.getShort(is64Bit ? 54 : 42) & 0xffff, entries = file.getShort(is64Bit ? 56 : 44) & 0xffff;
+        int entryLength = is64Bit ? 56 : 32;
+        for (int k = 0; k < entries; k++) {
+            long at = table + (long) k * entrySize;
+            if (at < 0 || at + entryLength > length) {
+                throw new IOException("the file is cut off: " + name);
+            }
+            int base = (int) at;
+            long offset = is64Bit ? file.getLong(base + 8) : file.getInt(base + 4) & 0xffffffffL;
+            long size = is64Bit ? file.getLong(base + 32) : file.getInt(base + 16) & 0xffffffffL;
+            if (file.getInt(base) == 1 && (offset < 0 || size < 0 || offset + size > length)) { // PT_LOAD
+                throw new IOException("the file is cut off: " + name);
+            }
+        }
+        return is64Bit;
+    }
+
+    /** @param processName the package name, as /proc/self/cmdline gives it on a device; null for unidbg's default */
+    private static AndroidEmulator boot(boolean is64Bit, String processName) {
         // UNIDBG_BACKEND: unicorn2 (default; breakpoints, stepping, tracing) or dynarmic (calls and breakpoints)
         String backendName = System.getenv().getOrDefault("UNIDBG_BACKEND", "unicorn2");
         BackendFactory backend;
@@ -84,9 +92,11 @@ public class McpServer {
             case "dynarmic": backend = new DynarmicFactory(false); break;
             default: throw new IllegalArgumentException("UNIDBG_BACKEND must be unicorn2 or dynarmic, not " + backendName);
         }
-        AndroidEmulator emulator = (is64Bit ? AndroidEmulatorBuilder.for64Bit() : AndroidEmulatorBuilder.for32Bit())
-                .addBackendFactory(backend)
-                .build();
+        AndroidEmulatorBuilder builder = is64Bit ? AndroidEmulatorBuilder.for64Bit() : AndroidEmulatorBuilder.for32Bit();
+        if (processName != null) {
+            builder.setProcessName(processName);
+        }
+        AndroidEmulator emulator = builder.addBackendFactory(backend).build();
         emulator.getMemory().setLibraryResolver(new AndroidResolver(23));
         emulator.getSyscallHandler().setEnableThreadDispatcher(true); // otherwise pthread_create succeeds but the thread never runs
         return emulator;
@@ -113,23 +123,36 @@ public class McpServer {
         return vm.addLocalObject(object);
     }
 
-    /** Nothing else frees the objects of earlier calls. Keep those that the next call uses. */
+    /**
+     * Nothing else frees the objects of earlier calls: unidbg ends the local references of the main thread when its own
+     * outermost JNI call returns (LocalRefs.call), which call_function does not go through. Do the same before each call,
+     * and keep the objects that the next call uses.
+     */
     private static void releaseLocalRefs(VM vm, List<Long> arguments) {
         List<DvmObject<?>> used = new ArrayList<>();
         for (long argument : arguments) {
-            DvmObject<?> object = vm.getObject((int) argument);
+            DvmObject<?> object = (int) argument == 0 ? null : vm.getObject((int) argument);
             if (object != null) {
                 used.add(object);
             }
         }
         try {
-            Method release = BaseVM.class.getDeclaredMethod("deleteLocalRefs");
-            release.setAccessible(true);
-            release.invoke(vm);
+            Field refsField = BaseVM.class.getDeclaredField("localRefs");
+            refsField.setAccessible(true);
+            Object refs = refsField.get(vm);
+            Field threadField = refs.getClass().getDeclaredField("mainThread");
+            threadField.setAccessible(true);
+            Object thread = threadField.get(refs);
+            Method end = refs.getClass().getDeclaredMethod("end", thread.getClass(), int.class);
+            end.setAccessible(true);
+            end.invoke(refs, thread, 0);
+            Method firstFrames = thread.getClass().getDeclaredMethod("pushFirstFrames");
+            firstFrames.setAccessible(true);
+            firstFrames.invoke(thread);
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException(e);
         }
-        used.forEach(vm::addLocalObject); // same handle as before: it is the object's hash code
+        used.forEach(vm::addLocalObject); // same reference as before: its entry number belongs to the object
     }
 
     private static String describeJniObject(VM vm, long value) {
@@ -208,9 +231,112 @@ public class McpServer {
         }
     }
 
+    /**
+     * What to load: a library file, or the name of a library inside an APK. With an APK, unidbg answers package name,
+     * version and signatures from it, serves its assets and finds the app's other libraries in it.
+     */
+    static final class Spec {
+        final File file; // null: none, or a library of the APK
+        final String name; // a library of the APK, without lib and .so
+        final File apk;
+
+        Spec(File file, String name, File apk) {
+            this.file = file;
+            this.name = name;
+            this.apk = apk;
+        }
+
+        /**
+         * @param library an absolute path, or with an APK also a name such as libfoo.so or foo; null or empty for none
+         */
+        static Spec of(String library, String apk) throws IOException {
+            File apkFile = null;
+            if (apk != null && !apk.isEmpty()) {
+                apkFile = new File(apk);
+                if (!apkFile.isAbsolute()) {
+                    throw new IOException("apk must be an absolute path, not " + apk);
+                }
+                if (!apkFile.isFile()) {
+                    throw new IOException("no such file: " + apkFile);
+                }
+                try (ZipFile zip = new ZipFile(apkFile)) {
+                    if (zip.getEntry("AndroidManifest.xml") == null) {
+                        throw new IOException("not an APK, as it has no AndroidManifest.xml: " + apkFile);
+                    }
+                } catch (java.util.zip.ZipException e) {
+                    throw new IOException("not an APK, as it is no zip file: " + apkFile);
+                }
+            }
+            if (library == null || library.isEmpty()) {
+                if (apkFile != null) {
+                    throw new IOException("with an APK, name the library to load from it, such as libfoo.so");
+                }
+                return new Spec(null, null, null);
+            }
+            File file = new File(library);
+            if (file.isAbsolute() || apkFile == null) {
+                if (!file.isAbsolute()) {
+                    throw new IOException("path must be absolute, not " + library + " (a library inside an APK needs apk as well)");
+                }
+                if (!file.isFile()) {
+                    throw new IOException("no such file: " + file);
+                }
+                return new Spec(file, null, apkFile);
+            }
+            String name = library.substring(library.lastIndexOf('/') + 1);
+            if (name.startsWith("lib") && name.endsWith(".so")) {
+                name = name.substring(3, name.length() - 3);
+            }
+            if (name.isEmpty() || name.endsWith(".so")) {
+                throw new IOException("give the library as libfoo.so or foo, not " + library);
+            }
+            return new Spec(null, name, apkFile);
+        }
+
+        String label() {
+            String library = file != null ? file.toString() : name != null ? "lib" + name + ".so" : "no library";
+            return apk == null ? library : library + " with " + apk;
+        }
+    }
+
+    private static final String[] ABIS = {"arm64-v8a", "armeabi-v7a"};
+
+    /**
+     * Whether the library of an APK is 64-bit, from the APK or its split for the ABI, as unidbg looks there first. Its
+     * other splits are left to unidbg: there the library is tried as 64-bit, then as 32-bit.
+     * @return null when neither the APK nor the split for the ABI has the library
+     */
+    private static Boolean apkLibraryIs64Bit(File apk, String name) throws IOException {
+        String soName = "lib" + name + ".so";
+        for (String abi : ABIS) {
+            File split = new File(apk.getParentFile(), "config." + abi.replace('-', '_') + ".apk");
+            for (File file : new File[]{apk, split}) {
+                if (!file.canRead()) {
+                    continue;
+                }
+                try (ZipFile zip = new ZipFile(file)) {
+                    ZipEntry entry = zip.getEntry("lib/" + abi + "/" + soName);
+                    if (entry == null) {
+                        continue;
+                    }
+                    byte[] bytes;
+                    try (InputStream in = zip.getInputStream(entry)) {
+                        bytes = in.readAllBytes();
+                    }
+                    boolean is64Bit = is64Bit(ByteBuffer.wrap(bytes), file + "!lib/" + abi + "/" + soName);
+                    if (is64Bit != abi.equals(ABIS[0])) {
+                        throw new IOException("lib/" + abi + "/" + soName + " in " + file + " is a library for the other ABI");
+                    }
+                    return is64Bit;
+                }
+            }
+        }
+        return null;
+    }
+
     /** An emulator with the library in it. */
     private static final class Target {
-        final File library;
+        final Spec spec;
         final AndroidEmulator emulator;
         final VM vm;
         final String description;
@@ -218,14 +344,48 @@ public class McpServer {
         final String warning;
 
         /** @param created is told about the emulator before any code of the library runs */
-        Target(File library, Consumer<Emulator<?>> created) throws IOException {
-            this.library = library;
-            boolean is64Bit = library == null || is64Bit(library);
-            emulator = boot(is64Bit);
+        Target(Spec spec, Consumer<Emulator<?>> created) throws IOException {
+            this.spec = spec;
+            Boolean is64Bit;
+            if (spec.file != null) {
+                is64Bit = is64Bit(spec.file);
+            } else if (spec.name != null) {
+                is64Bit = apkLibraryIs64Bit(spec.apk, spec.name);
+            } else {
+                is64Bit = true;
+            }
+            String packageName = null;
+            if (spec.apk != null) {
+                try {
+                    packageName = ApkFactory.createApk(spec.apk).getPackageName();
+                } catch (RuntimeException e) {
+                    throw new IOException("unidbg cannot read the APK " + spec.apk + ": " + e, e);
+                }
+            }
+            AndroidEmulator emulator = null;
+            VM vm = null;
+            for (boolean bits : is64Bit != null ? new boolean[]{is64Bit} : new boolean[]{true, false}) {
+                emulator = boot(bits, packageName);
+                try {
+                    vm = spec.apk == null ? emulator.createDalvikVM() : emulator.createDalvikVM(spec.apk);
+                } catch (RuntimeException e) {
+                    emulator.close();
+                    throw new IOException("unidbg cannot read the APK " + spec.apk + ": " + e, e);
+                }
+                if (is64Bit != null || vm.findLibrary("lib" + spec.name + ".so") != null) {
+                    break;
+                }
+                emulator.close();
+                emulator = null;
+            }
+            if (emulator == null) {
+                throw new IOException("lib" + spec.name + ".so is in neither lib/arm64-v8a nor lib/armeabi-v7a of " + spec.apk + " or its splits");
+            }
+            this.emulator = emulator;
+            this.vm = vm;
             created.accept(emulator);
-            vm = emulator.createDalvikVM();
-            vm.setJni(new AbstractJni() {});
-            if (library == null) {
+            vm.setJni(answers.jni());
+            if (spec.file == null && spec.name == null) {
                 description = "empty emulator, no library";
                 warning = "";
                 return;
@@ -236,12 +396,17 @@ public class McpServer {
             DalvikModule dm;
             String problem = "";
             try {
-                dm = vm.loadLibrary(library, false);
+                dm = spec.file != null ? vm.loadLibrary(spec.file, false) : vm.loadLibrary(spec.name, false);
                 try {
                     dm.callJNI_OnLoad(emulator);
                 } catch (RuntimeException e) { // usually a Java method that AbstractJni does not implement
-                    problem = "WARNING: JNI_OnLoad failed (" + e.getMessage() + "), so functions it registers or prepares may not work.\n";
+                    Throwable cause = e.getCause() != null ? e.getCause() : e;
+                    String hint = answers.hint(String.valueOf(cause.getMessage()));
+                    problem = "WARNING: JNI_OnLoad failed (" + e.getMessage() + "), so functions it registers or prepares may not work." +
+                            (hint == null ? "" : " " + hint + " Then reset_emulator runs JNI_OnLoad again.") + '\n';
                 }
+            } catch (RuntimeException e) { // the caller closes the emulator
+                throw new IOException("loading " + spec.label() + " failed: " + e, e);
             } finally {
                 System.setIn(commands);
             }
@@ -249,8 +414,20 @@ public class McpServer {
                 problem = "WARNING: loading was cut short, because the library ran an undefined instruction or a breakpoint of its own. The server log shows where. " +
                         "Functions it registers or prepares may not work.\n";
             }
+            String apk = "";
+            if (spec.apk != null) {
+                String version;
+                try {
+                    version = vm.getVersionName() == null ? "" : ", version " + vm.getVersionName();
+                } catch (RuntimeException e) { // its parser fails on resource tables made to break such tools
+                    version = "";
+                    problem += "WARNING: unidbg cannot read the version from the manifest of the APK (" + e.getMessage() + "), " +
+                            "so a JNI call that asks for it, such as PackageManager.getPackageInfo, will fail. set_java_answer can supply it.\n";
+                }
+                apk = " from APK " + spec.apk + " (package " + vm.getPackageName() + version + ")";
+            }
             warning = problem;
-            description = "loaded " + library + " at 0x" + Long.toHexString(dm.getModule().base)
+            description = "loaded " + (spec.file != null ? spec.file.toString() : dm.getModule().name) + apk + " at 0x" + Long.toHexString(dm.getModule().base)
                     + " (size 0x" + Long.toHexString(dm.getModule().size) + ")";
         }
 
@@ -258,7 +435,7 @@ public class McpServer {
             if (!warning.isEmpty()) {
                 System.err.println("[McpServer] " + warning.trim());
             }
-            (library == null ? System.err : System.out).println("[McpServer] " + description);
+            (spec.file == null && spec.name == null ? System.err : System.out).println("[McpServer] " + description);
         }
 
         /**
@@ -279,6 +456,9 @@ public class McpServer {
     /** Replaced by reset_emulator and load_library, on the main thread. */
     private static Target current;
 
+    /** The answers to Java calls, for every emulator. */
+    private static final JavaAnswers answers = new JavaAnswers();
+
     private static void describeArguments(com.github.unidbg.mcp.McpServer server) {
         server.setCallExtension(
                 "- JNIEnv*: \"env\". For Java_* and RegisterNatives functions: [\"env\", \"jclass:com/example/Foo\", ...]\n" +
@@ -286,17 +466,11 @@ public class McpServer {
                 numbers -> releaseLocalRefs(current.vm, numbers), arg -> jniArgument(current.vm, arg), value -> describeJniObject(current.vm, value));
     }
 
-    private static com.github.unidbg.mcp.McpServer.Target replace(com.github.unidbg.mcp.McpServer server, String path, Consumer<Emulator<?>> created) throws IOException {
-        File library = path == null ? current.library : new File(path);
-        if (path != null && !library.isAbsolute()) {
-            throw new IOException("path must be absolute, not " + path);
-        }
-        if (library != null && !library.isFile()) {
-            throw new IOException("no such file: " + library);
-        }
-        Target next = new Target(library, created);
+    private static com.github.unidbg.mcp.McpServer.Target replace(com.github.unidbg.mcp.McpServer server, String path, String apk, Consumer<Emulator<?>> created) throws IOException {
+        Spec spec = path == null ? current.spec : Spec.of(path, apk);
+        Target next = new Target(spec, created);
         String text = next.description + '\n' + next.warning +
-                "This is a new emulator: breakpoints, patches, allocations and Java objects are gone, and addresses may differ.\n" +
+                "This is a new emulator: breakpoints, patches, allocations and Java objects are gone, and addresses may differ. Answers set with set_java_answer stay.\n" +
                 (path == null ? "" : "A restart of the server loads the library it was started with again.\n");
         return new com.github.unidbg.mcp.McpServer.Target(text, () -> {
             next.reportTo(server);
@@ -306,12 +480,36 @@ public class McpServer {
         });
     }
 
+    private static String javaAnswerTool(JSONObject args, boolean set) {
+        String signature = args.getString("signature"), firstArg = args.getString("first_arg");
+        try {
+            if (set) {
+                return answers.set(signature, args.getString("value"), firstArg);
+            }
+            String removed = answers.remove(signature, firstArg);
+            return removed != null ? removed : "No such answer" + (firstArg == null ? "" : " for that first argument") + ". list_java_calls shows them.\n";
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(e.getMessage() + ". " + JavaAnswers.typeHelp() + '.');
+        }
+    }
+
+    /** Parameter names and descriptions, in this order. */
+    private static Map<String, String> orderedParams(String... namesAndDescriptions) {
+        Map<String, String> params = new LinkedHashMap<>();
+        for (int i = 0; i < namesAndDescriptions.length; i += 2) {
+            params.put(namesAndDescriptions[i], namesAndDescriptions[i + 1]);
+        }
+        return params;
+    }
+
     public static void main(String[] args) throws Exception {
         // --- Resolve configuration ---
         // Priority: CLI arg[0] > UNIDBG_LIB env var
         // Everything up to the server start depends only on the configuration, so a failure would repeat
         // on every restart. Exit code 2 tells systemd not to retry.
         String libPath = args.length > 0 ? args[0] : System.getenv("UNIDBG_LIB");
+        // UNIDBG_APK: the app's APK. UNIDBG_LIB can then also name a library inside it, such as libfoo.so
+        String apkPath = System.getenv("UNIDBG_APK");
         int port = 0;
         try {
             // Priority: CLI arg[1] > UNIDBG_PORT env var > default 9239
@@ -319,7 +517,7 @@ public class McpServer {
             if (port < 1 || port > 65535) {
                 throw new IllegalArgumentException("port must be between 1 and 65535, not " + port);
             }
-            current = new Target(libPath == null || libPath.isEmpty() ? null : new File(libPath), emulator -> {});
+            current = new Target(Spec.of(libPath, apkPath), emulator -> {});
             current.log();
         } catch (Throwable t) {
             System.err.println("[McpServer] cannot start with this configuration: " + t);
@@ -335,7 +533,24 @@ public class McpServer {
                         "Call one with call_function: [\"env\", \"jclass:the/Class\", ...].",
                 Map.of("filter", "Optional. Part of the class, method or signature, ignoring case"),
                 toolArgs -> listJniNatives(current.emulator, current.vm, toolArgs.getString("filter")));
-        server.setTargetLoader((path, created) -> replace(server, path, created));
+        server.addHostTool("set_java_answer", "Give the value that a Java method or field returns when the native code calls it through JNI and unidbg has none, " +
+                        "which fails the call with the signature: the error and list_java_calls show it. Take the value from the device (Frida, adb), not a guess. " +
+                        "Answers stay until removed, also after reset_emulator and load_library. " + JavaAnswers.typeHelp() + '.',
+                orderedParams("signature", "As in the error: class->method(arguments)return, such as android/content/Context->getPackageName()Ljava/lang/String;, " +
+                                "or class->field:type, such as com/example/Config->DEBUG:Z",
+                        "value", "The value, by the type the signature returns: see the description",
+                        "first_arg", "Optional. Answer only when the first argument is this: its text for a String, a decimal number, true or false, hex for a byte[], or null. " +
+                                "Without it, the answer is for any call to the method that has no more specific one."),
+                toolArgs -> javaAnswerTool(toolArgs, true));
+        server.addHostTool("remove_java_answer", "Remove an answer set with set_java_answer.",
+                orderedParams("signature", "The signature as it was set, or 'all' to remove every answer",
+                        "first_arg", "Optional. The first_arg it was set with"),
+                toolArgs -> javaAnswerTool(toolArgs, false));
+        server.addHostTool("list_java_calls", "List the Java methods and fields that the native code called through JNI and that had no answer since this emulator started " +
+                        "(each failed its call), with how often and the last first argument; and the answers set with set_java_answer, with how often each was used.",
+                Map.of(), toolArgs -> answers.list());
+        server.setFailureHint(answers::hint);
+        server.setTargetLoader((path, apk, created) -> replace(server, path, apk, created));
         current.reportTo(server);
 
         server.start();

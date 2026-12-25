@@ -352,9 +352,10 @@ public class McpServer {
         /**
          * Runs on the debugger thread. Must not change anything about the current target.
          * @param library null for the current one
+         * @param apk the app's APK, or null; ignored when library is null
          * @param created to be told about the new emulator before any of its code runs, so that stop_execution can reach it
          */
-        Target load(String library, Consumer<Emulator<?>> created) throws Exception;
+        Target load(String library, String apk, Consumer<Emulator<?>> created) throws Exception;
     }
 
     /** LOCAL EXTENSION: leaves the loop of the old emulator's debugger. The host then runs the new one's. An Error, as that loop catches exceptions. */
@@ -382,13 +383,13 @@ public class McpServer {
     }
 
     /** The old emulator goes only once the new one works. */
-    JSONObject switchTarget(String library) {
+    JSONObject switchTarget(String library, String apk) {
         McpTools old = mcpTools;
         if (old.isRunning()) {
             return McpTools.errorResult("A call is paused. End it with continue_execution or stop_execution first.");
         }
         try {
-            Target target = targetLoader.load(library, emulator -> loading = old.forEmulator(emulator));
+            Target target = targetLoader.load(library, apk, emulator -> loading = old.forEmulator(emulator));
             McpTools next = loading;
             if (isStopRequested()) {
                 next.close();
@@ -954,7 +955,9 @@ public class McpServer {
                 "- Large data: save_memory and load_memory copy between memory and a file, instead of hex in the conversation.\n" +
                 "- To see who calls a function, with what and what it returns: add_hook, call, read_hook_log. It does not pause, unlike a breakpoint.\n" +
                 "- To try many inputs from the same state: save_snapshot, call, restore_snapshot, call, ...\n" +
-                (canSwitchTarget() ? "- reset_emulator starts afresh with the same library, load_library with another one. Both discard breakpoints, patches and memory.\n" : "") +
+                (canSwitchTarget() ? "- reset_emulator starts afresh with the same library, load_library with another one, or one from an APK (apk). Both discard breakpoints, patches and memory.\n" : "") +
+                (mcpTools.hasHostTool("set_java_answer") ? "- A call that fails on a Java method names its signature. list_java_calls lists them; set_java_answer gives the device's value " +
+                        "(never a guess), then reset_emulator if JNI_OnLoad needed it.\n" : "") + // LOCAL EXTENSION
                 "- iOS: dump_objc_class/dump_gpb_protobuf call ObjC runtime internally, WILL modify registers/stack.";
     }
 
@@ -1005,6 +1008,11 @@ public class McpServer {
     /** LOCAL EXTENSION, see {@link McpTools#setCallExtension}. */
     public void setCallExtension(String help, Consumer<List<Long>> beforeCall, Function<String, Object> args, LongFunction<String> result) {
         mcpTools.setCallExtension(help, beforeCall, args, result);
+    }
+
+    /** LOCAL EXTENSION, see {@link McpTools#setFailureHint}. */
+    public void setFailureHint(Function<String, String> hint) {
+        mcpTools.setFailureHint(hint);
     }
 
     /** LOCAL EXTENSION, see {@link McpTools#addHostTool}. */

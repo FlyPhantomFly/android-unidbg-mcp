@@ -6,7 +6,7 @@
 
     <groupId>com.github.dragon</groupId>
     <artifactId>unidbg-mcp</artifactId>
-    <version>1.11.0</version>
+    <version>1.12.0</version>
     <packaging>jar</packaging>
 
     <name>unidbg-mcp</name>
@@ -15,7 +15,7 @@
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.release>11</maven.compiler.release>
-        <unidbg.version>c0dcad30e1</unidbg.version>
+        <unidbg.version>b1371a6881</unidbg.version>
     </properties>
 
     <!-- unidbg is distributed via JitPack builds of github.com/zhkl0228/unidbg -->
@@ -27,7 +27,7 @@
     </repositories>
 
     <dependencies>
-        <!-- unidbg Android emulator: pinned to upstream master commit c0dcad30e1
+        <!-- unidbg Android emulator: pinned to upstream master commit b1371a6881
              (JitPack publishes commit builds under com.github.USER.REPO) -->
         <dependency>
             <groupId>com.github.zhkl0228.unidbg</groupId>
@@ -88,7 +88,7 @@
         <dependency>
             <groupId>org.scijava</groupId>
             <artifactId>native-lib-loader</artifactId>
-            <version>2.3.5</version>
+            <version>2.5.0</version>
         </dependency>
         <dependency>
             <groupId>com.github.zhkl0228</groupId>
@@ -105,6 +105,13 @@
             <artifactId>demumble</artifactId>
             <version>1.0.4</version>
         </dependency>
+        <!-- Unit tests without an emulator. JUnit 5, as 6 needs Java 17 and the jar runs on 11 -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>5.14.4</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
@@ -117,6 +124,11 @@
                 <configuration>
                     <release>11</release>
                 </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.5.4</version>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
