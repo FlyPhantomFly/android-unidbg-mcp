@@ -13,3 +13,7 @@ reports/
 
 # upstream bug record (local-only)
 docs/UPSTREAM-BUGS.md
+
+# Python bytecode caches
+__pycache__/
+*.pyc
