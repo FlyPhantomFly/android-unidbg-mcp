@@ -77,6 +77,8 @@ When you run `java -jar unidbg-mcp-<version>.jar /path/to/libfoo.so`, the server
    `libc.so`. By default these come with unidbg, in their Android 6.0 (API 23)
    versions. `UNIDBG_SDK=36` selects Android 16 (API 36) system libraries for
    64-bit libraries. With an APK, the app's own libraries it needs come from the APK.
+   Other libraries in the same directory as yours are used too, but `libc.so`,
+   `libm.so` and `libdl.so` are always those of the chosen version.
 3. Runs `JNI_OnLoad` if the library has one. Android does the same when an app
    loads a library, and many libraries use it to set themselves up.
 4. Starts listening on `127.0.0.1`, port 9239 unless you chose another.

@@ -7,7 +7,7 @@ Each case prints OK, DEFECT or SKIP. Exit status is the number of DEFECT/ERROR c
 Expects unidbg's bundled SDK 23 arm64 libc.so. Takes one to two minutes. Timeouts on a busy machine are not defects:
 check the load, then rerun those cases with --only and fewer --jobs.
 """
-import argparse, math, json, os, re, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import argparse, hashlib, math, json, os, re, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request, zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 
@@ -704,6 +704,30 @@ def sdk36(a):
         return bool(line) and "ARM64" in line[0] and "0x2a" in r, f"{line[0] if line else None!r}, atol -> {r!r}"
 
 
+def system_libraries(a):
+    """libc.so comes from the chosen SDK, not from beside the library: another Android's malloc waits forever. libcrypto.so beside libssl.so is used."""
+    seen = {}
+    with tempfile.TemporaryDirectory() as d:
+        with zipfile.ZipFile(a.jar) as jar:
+            for sdk in ("23", "36"):
+                os.mkdir(os.path.join(d, sdk))
+                for name in ("libc", "libm", "libdl", "libcrypto", "libssl"):
+                    with open(os.path.join(d, sdk, name + ".so"), "wb") as f:
+                        f.write(jar.read(f"android/sdk{sdk}/lib64/{name}.so"))
+        for files, sdk in (("36", "23"), ("23", "36"), ("36", "36")):
+            with Server(argparse.Namespace(**{**vars(a), "lib": os.path.join(d, files, "libcrypto.so"), "env": {"UNIDBG_SDK": sdk}})) as s:
+                out = (re.search(r"0x\w+", s.tool("allocate_memory", size=32) or "") or ["0x0"])[0]
+                s.tool("call_symbol", 20, module_name="libcrypto.so", symbol_name="SHA256", args=["s:abc", "0x3", out])
+                memory = re.sub(r"\s", "", s.tool("read_memory", address=out, size=32) or "").lower()
+                seen[f"{files} on {sdk}"] = hashlib.sha256(b"abc").hexdigest()[:32] in memory
+                if files != sdk:
+                    seen[f"{files} on {sdk}, libc"] = "runs in place of" in (s.tool("load_library", 30, path=os.path.join(d, files, "libc.so")) or "")
+                    text = s.tool("load_library", 30, path=os.path.join(d, files, "libssl.so")) or ""
+                    crypto = re.search(r"libcrypto\.so 0x\w+ (0x\w+)", s.tool("list_modules") or "")
+                    seen[f"{files} on {sdk}, libssl"] = "libc.so" in text and f"now SDK {sdk}" in text and crypto is not None and crypto[1] == {"36": "0x188000", "23": "0x130000"}[files]
+    return all(seen.values()), f"{seen}"
+
+
 def stop_alloc(s):
     """allocate_memory and free_memory call malloc and free, so they can pause and must be stoppable. Traces survive them."""
     c = dict(module_name="libc.so")
@@ -810,16 +834,20 @@ def threads(s):
     def start(*code):
         for i, x in enumerate(code):
             s.tool("patch", address=hex(body + 4 * i), assembly=x)
-        s.tool("write_memory", address=out, hex_bytes="00" * 8)
+        s.tool("write_memory", address=out, hex_bytes="00" * 16)
         return "ret=0x0" in call("pthread_create", hex(buf), "null", hex(body), out)
 
-    work = ("mov x1, #7", "str x1, [x0]", "mov x0, #0", "ret")
-    seen = [start(*work), "1 more created" in s.tool("get_threads"), "ret=0x0" in call("pthread_join", handle(), "null"), value() == "7"]
+    # The thread may get its first turn at any time, so it waits for a flag before it does anything.
+    go = lambda: s.tool("write_memory", address=hex(buf + 40), hex_bytes="01")
+    at = body + 8
+    work = ("ldr x1, [x0, #8]", f"cbz x1, #{hex(body)}", "mov x1, #7", "str x1, [x0]", "mov x0, #0", "ret")
+    seen = [start(*work), "No threads" not in s.tool("get_threads") and value() == "0" and bool(go()), "ret=0x0" in call("pthread_join", handle(), "null"), value() == "7"]
     # breakpoint inside the thread, then finish normally; then the same but stop there
     for tool in ("continue_execution", "stop_execution"):
         start(*work)
         s.tool("poll_events", timeout_ms=0)
-        s.tool("add_breakpoint", address=hex(body), temporary=True)
+        s.tool("add_breakpoint", address=hex(at), temporary=True)
+        go()
         seen.append("PAUSED" in call("pthread_join", handle(), "null") and "tid=" in s.tool("get_threads"))
         s.tool(tool, 15)
         done = s.drain()
@@ -1516,8 +1544,8 @@ def snapshot(s):
     locked = "nothing can release" in call("strdup", "s:" + "x" * 3000)
     back()
     seen["lock"] = locked and "ret=0x" in call("strdup", "s:" + "x" * 3000)
-    call("pthread_create", mapped, "null", hex(s.sym("labs")), "0x5")
-    waiting = "created" in s.tool("get_threads") and "threads of its own" in (s.tool("save_snapshot") or "")
+    call("pthread_create", mapped, "null", hex(s.sym("pause")), "0x5")  # never ends, so it is there whether or not it ran already
+    waiting = "No threads" not in s.tool("get_threads") and "threads of its own" in (s.tool("save_snapshot") or "")
     back()
     seen["thread"] = waiting and "No threads" in s.tool("get_threads") and "0x2a" in s.atol()
     for _ in range(3):  # and new threads still work
@@ -1853,7 +1881,6 @@ def java_answers(s):
 
 def make_apk(path, sample, libs):
     """An APK with the manifest of unidbg's sample and the given libraries: {"arm64-v8a": file, ...}."""
-    import zipfile
     with zipfile.ZipFile(sample) as src, zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as dst:
         for item in src.infolist():
             dst.writestr(item, src.read(item))
@@ -1924,7 +1951,7 @@ def main():
 
     jna = lambda abi: os.path.join(os.path.abspath(os.path.expanduser(a.jna)), abi, "libjnidispatch.so")
     jobs = [(c.__name__, c, a.lib) for c in cases]
-    jobs += [("bad_config", bad_config, None), ("sdk36", sdk36, None), ("snapshot_memory", snapshot_memory, None), ("memory_file_dir", memory_file_dir, None), ("apk", apk, None), ("arm32", arm32, jna("armeabi-v7a")),
+    jobs += [("bad_config", bad_config, None), ("sdk36", sdk36, None), ("system_libraries", system_libraries, None), ("snapshot_memory", snapshot_memory, None), ("memory_file_dir", memory_file_dir, None), ("apk", apk, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
     jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, memory_trace, jni_natives, trace_file, trace_analysis, temporary_over_permanent, pointer_depth,
                                                                            lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, hooks, hooks_busy, memory_file, java_answers)]

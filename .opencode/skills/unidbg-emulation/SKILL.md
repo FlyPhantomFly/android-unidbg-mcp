@@ -13,7 +13,7 @@ Behaviour below is that of v1.14.0 (2026-12-27). `check_connection` shows the se
 2. `list_modules`: take the target's base from here. Only offsets carry over between unidbg, IDA and a device.
 3. Work strictly one call at a time.
 
-The default SDK is 23 (Android 6.0). Start the slot with `UNIDBG_SDK=36` for Android 16 (64-bit targets only; 32-bit libraries are refused at startup). `UNIDBG_TIME_SLICE_MS` sets the thread time slice (default 1 ms; `0` disables preemption).
+The default SDK is 23 (Android 6.0). Start the slot with `UNIDBG_SDK=36` for Android 16 (64-bit targets only; 32-bit libraries are refused at startup). `libc.so`, `libm.so` and `libdl.so` come from that version even if the library's directory has others (before v1.14.1 those were used, and `malloc` then failed or waited forever); other libraries beside it are loaded. `UNIDBG_TIME_SLICE_MS` sets the thread time slice (default 1 ms; `0` disables preemption).
 
 ## Breakpoint loop
 

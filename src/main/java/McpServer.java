@@ -7,8 +7,8 @@ import com.github.unidbg.arm.backend.DynarmicFactory;
 import com.github.unidbg.arm.backend.Unicorn2Factory;
 import com.github.unidbg.linux.android.AndroidEmulatorBuilder;
 import com.github.unidbg.linux.android.AndroidResolver;
+import com.github.unidbg.linux.android.ElfLibraryFile;
 import com.github.unidbg.linux.android.dvm.BaseVM;
-import com.github.unidbg.linux.android.dvm.DalvikModule;
 import com.github.unidbg.linux.android.dvm.VM;
 import com.github.unidbg.linux.android.dvm.apk.ApkFactory;
 
@@ -22,13 +22,16 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.Consumer;
 import com.github.unidbg.linux.android.dvm.DvmClass;
 import com.github.unidbg.linux.android.dvm.DvmObject;
 import com.github.unidbg.linux.android.dvm.StringObject;
 import com.github.unidbg.linux.android.dvm.array.ByteArray;
 import com.github.unidbg.pointer.UnidbgPointer;
+import com.github.unidbg.spi.LibraryFile;
 import org.apache.commons.codec.DecoderException;
 import org.apache.commons.codec.binary.Hex;
 import java.io.IOException;
@@ -427,12 +430,15 @@ public class McpServer {
             InputStream commands = System.in;
             NoCommands noCommands = new NoCommands(emulator);
             System.setIn(noCommands);
-            DalvikModule dm;
+            Module module;
+            int sdk = parseSdk(System.getenv("UNIDBG_SDK"));
+            Set<String> unused = new TreeSet<>();
             String problem = "";
             try {
-                dm = spec.file != null ? vm.loadLibrary(spec.file, false) : vm.loadLibrary(spec.name, false);
+                LibraryFile target = spec.file != null ? new ElfLibraryFile(spec.file, emulator.is64Bit()) : vm.findLibrary("lib" + spec.name + ".so");
+                module = emulator.getMemory().load(new WithSystemLibraries(target, new AndroidResolver(sdk), unused), false);
                 try {
-                    dm.callJNI_OnLoad(emulator);
+                    vm.callJNI_OnLoad(emulator, module);
                 } catch (RuntimeException e) { // usually a Java method that AbstractJni does not implement
                     Throwable cause = e.getCause() != null ? e.getCause() : e;
                     String hint = answers.hint(String.valueOf(cause.getMessage()));
@@ -460,9 +466,16 @@ public class McpServer {
                 }
                 apk = " from APK " + spec.apk + " (package " + vm.getPackageName() + version + ")";
             }
+            if (spec.file != null && spec.file.getName().equals("libc.so")) {
+                problem += "NOTE: this libc.so runs in place of that of SDK " + sdk + ". If it is of another Android version, functions such as malloc can fail or wait forever.\n";
+            }
+            if (!unused.isEmpty()) {
+                problem += "NOTE: " + String.join(", ", unused) + (spec.apk == null ? " beside the library" : " in the APK") + " not used: they are always those of the chosen Android version, now SDK " + sdk +
+                        (sdk == 23 && emulator.is64Bit() ? ". If the library comes from a newer Android, UNIDBG_SDK=36 may suit it better" : "") + ".\n";
+            }
             warning = problem;
-            description = "loaded " + (spec.file != null ? spec.file.toString() : dm.getModule().name) + apk + " at 0x" + Long.toHexString(dm.getModule().base)
-                    + " (size 0x" + Long.toHexString(dm.getModule().size) + ")";
+            description = "loaded " + (spec.file != null ? spec.file.toString() : module.name) + apk + " at 0x" + Long.toHexString(module.base)
+                    + " (size 0x" + Long.toHexString(module.size) + ")";
         }
 
         void log() {

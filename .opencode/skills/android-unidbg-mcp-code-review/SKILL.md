@@ -79,7 +79,7 @@ python3 .opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py tar
 
 The `apk` case builds APKs from that sample's manifest and the `--jna` libraries; without the sample it reports `SKIP` in its detail.
 
-Run it for both `--backend unicorn2` and `--backend dynarmic`. Every case must print `OK` (`SKIP` means a test library is missing: report it as skipped); a `DEFECT` or `ERROR` is a finding. On a busy machine timeouts are not: check the load, then rerun those cases with `--only NAME --jobs 2`.
+Run it for both `--backend unicorn2` and `--backend dynarmic`. Every case must print `OK` (`SKIP` means a test library is missing: report it as skipped); a `DEFECT` or `ERROR` is a finding. On a busy machine timeouts are not: check the load, then rerun those cases with `--only NAME --jobs 2`. With `UNIDBG_SDK=36` in the environment, these cannot pass: the 32-bit cases, `arm32`, `assemble_thumb`, `apk` and `load_other` (32-bit libraries are refused), `lock_left`, `reset` and `snapshot` (their lock check stops `malloc` in `pthread_mutex_unlock`, which Android 16's does not call), `step_out_late` (offsets in Android 6's `strtol`) and `memory_trace` (Android 16's `memset` writes twice, so it pauses twice).
 
 ### 5. Catalog, docs, and deployment drift
 
