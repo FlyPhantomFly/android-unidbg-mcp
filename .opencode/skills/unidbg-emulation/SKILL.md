@@ -5,7 +5,7 @@ description: Drive the unidbg MCP server to run Android ARM and ARM64 native cod
 
 # Emulating with the unidbg MCP server
 
-Behaviour below is that of v1.13.0 (2026-12-26). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Before v1.11.0, Dynarmic had no tracing and only `step_out`, could not stop a loop, and a bad pointer ended the server. Before v1.12.0 there are no Java answers and no `apk` for `load_library`. Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.14.0 (2026-12-27). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Before v1.11.0, Dynarmic had no tracing and only `step_out`, could not stop a loop, and a bad pointer ended the server. Before v1.14.0 there are no tools that read traces. Before v1.12.0 there are no Java answers and no `apk` for `load_library`. Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
@@ -100,7 +100,7 @@ Answers stay across `reset_emulator` and `load_library` until `remove_java_answe
 ## Finding and following code (v1.4.0 and newer)
 
 - A Java native method with no `Java_...` export: `list_jni_natives` gives its address, class and signature.
-- A long run: `trace_to_file` before the call, instead of `trace_code`, whose events are dropped after 10,000. The call's result names the file and the hottest code. Then `summarize_trace` (loops, calls, dispatchers, tables, crypto constants), `compare_traces` (two inputs) and `find_value_origin` (where a result came from, 64-bit). Search the file with `grep` rather than reading it whole: a line is 100 to 150 bytes. Delete the file afterwards; unless the slot sets `UNIDBG_TRACE_DIR`, it is in the temporary directory, which may be in memory.
+- A long run: `trace_to_file` before the call, instead of `trace_code`, whose events are dropped after 10,000. The call's result names the file and the hottest code. Then `summarize_trace` (loops, calls, dispatchers, tables, crypto constants), `compare_traces` (two inputs) and `find_value_origin` (where a result came from, 64-bit; "UNSURE" or "outside of the trace" means: record a larger range). They take the file's name. Search the file with `grep` rather than reading it whole: a line is 100 to 150 bytes. Delete the file afterwards; unless the slot sets `UNIDBG_TRACE_DIR`, it is in the temporary directory, which may be in memory.
 
 ## Memory to and from files (v1.8.0 and newer)
 

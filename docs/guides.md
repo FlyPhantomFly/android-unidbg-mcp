@@ -295,7 +295,8 @@ after `=>` the values it changed:
 [libc.so 0x65200] [42018052] 0x12095200: "mov w2, #0xa" w2=0x1210b270 => w2=0xa
 ```
 
-Let the server read the file first:
+Real lines start with the time. You rarely have to read them yourself, because three
+tools do it, given the `file_name`:
 
 - `summarize_trace` lists the loops, calls and lookup tables, the dispatcher of an
   interpreter, and constants of algorithms such as SHA-256.
@@ -308,7 +309,7 @@ If code outside of the traced range changed a value, `find_value_origin` says so
 Record a larger range then. The ideas for these three come from
 [AndroidDecryptHub](https://github.com/decrypthub/AndroidDecryptHub) (MIT).
 
-Real lines start with the time. These files grow fast, so search them with `grep`
+These files grow fast, so search them with `grep`
 and delete them when you are done.
 
 ## Copy memory to and from files

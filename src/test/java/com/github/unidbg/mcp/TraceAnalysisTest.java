@@ -241,13 +241,17 @@ class TraceAnalysisTest {
     }
 
     private Path lines(String... instructions) throws IOException {
+        return linesIn("lines.txt", instructions);
+    }
+
+    private Path linesIn(String name, String... instructions) throws IOException {
         StringBuilder sb = new StringBuilder();
         long address = 0x1000;
         for (String instruction : instructions) {
             sb.append("\n[10:00:00 000][a.so 0x").append(Long.toHexString(address)).append("] [00000000] 0x").append(Long.toHexString(0x10000000 + address)).append(": ").append(instruction);
             address += 4;
         }
-        return Files.write(dir.resolve("lines.txt"), sb.toString().getBytes(StandardCharsets.UTF_8));
+        return Files.write(dir.resolve(name), sb.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     /** unidbg does not tell what this form loads. The lines are from strcpy-like code in a real trace. */
@@ -270,6 +274,68 @@ class TraceAnalysisTest {
         String text = origin(file, "x1", 0);
         assertHas(text, "x2 = 0x41: before the trace");
         assertFalse(text.contains("UNSURE"), text);
+    }
+
+    @Test
+    void registerSetOutsideOfTheTrace() throws IOException {
+        Path file = lines("\"mov w0, #1\" => w0=0x1", "\"nop\"", "\"mov w1, w0\" w0=0x5 => w1=0x5");
+        assertHas(origin(file, "w1", 0), "x0 = 0x5: set outside of the trace, after line 2 left 0x1");
+    }
+
+    /** At 0x120004c0, ldr r1, [pc, #0x118] reads 0x120005e0. unidbg notes 0x120005d8. */
+    @Test
+    void pcRelative32() throws IOException {
+        try (TraceLog log = open(trace("vm-32"))) {
+            TraceLine line = log.next();
+            while (line.address != 0x120004c0L) {
+                line = log.next();
+            }
+            assertHas(line.before, "(r 0x120005d8 4)");
+            assertEquals(0x120005e0L, line.accesses(false).get(0).address);
+        }
+    }
+
+    @Test
+    void constantsOfAlgorithms() throws IOException {
+        String[] numbers = {"6a09e667", "bb67ae85", "3c6ef372", "f3bcc908", "84caa73b", "fe94f82b"};
+        for (char kind : new char[]{'r', 'w'}) { // SHA-512 on 32 bits, and the same numbers in 64-bit code
+            String[] code = new String[numbers.length];
+            for (int i = 0; i < code.length; i++) {
+                code[i] = "\"ldr " + kind + i + ", [" + (kind == 'r' ? "r9" : "x9") + "]\" => " + kind + i + "=0x" + numbers[i];
+            }
+            try (TraceLog log = open(lines(code))) {
+                String text = TraceSummary.of(log, NOTHING_KNOWN);
+                assertEquals(kind == 'r', text.contains("SHA-512, in halves of 32 bits: 3 different"), text);
+                assertEquals(kind == 'w', text.contains("SHA-256 initial values: 3 different"), text);
+            }
+        }
+        // The value shows only where it is used
+        Path file = lines("\"ldr x3, [x1], #8\" (r 0x5000 8) x3=0x0 x1=0x5000 => x1=0x5008", "\"eor x0, x0, x3\" x0=0x0 x3=0xcbf29ce484222325 => x0=0xcbf29ce484222325");
+        try (TraceLog log = open(file)) {
+            assertHas(TraceSummary.of(log, NOTHING_KNOWN), "FNV hash: 1 different, first at line 2");
+        }
+        file = lines("\"sha1h s3, s0\"", "\"nop\"", "\"sha1h s2, s0\"");
+        try (TraceLog log = open(file)) {
+            assertHas(TraceSummary.of(log, NOTHING_KNOWN), "Crypto instructions: sha1h x2");
+        }
+    }
+
+    private String compareLines(String[] a, String[] b) throws IOException {
+        try (TraceLog x = open(linesIn("a.txt", a)); TraceLog y = open(linesIn("b.txt", b))) {
+            return TraceCompare.of(x, y, NOTHING_KNOWN);
+        }
+    }
+
+    @Test
+    void comparesThroughMemory() throws IOException {
+        String text = compareLines(new String[]{"\"str w1, [x0]\" (w 0x5000 4) w1=0x1 x0=0x5000", "\"ldr w2, [x0]\" (r 0x5000 4) x0=0x5000 => w2=0x1"},
+                new String[]{"\"str w1, [x0]\" (w 0x5000 4) w1=0x2 x0=0x5000", "\"ldr w2, [x0]\" (r 0x5000 4) x0=0x5000 => w2=0x2"});
+        assertHas(text, "w1 was set outside of the traces, or before: w1=0x1 in A, w1=0x2 in B");
+        assertFalse(text.contains("different memory"), "it was stored just before:\n" + text);
+        String load = "\"ldr x3, [x1], #8\" (r 0x5000 8) x3=0x0 x1=0x5000 => x1=0x5008";
+        text = compareLines(new String[]{load, "\"str x3, [x6]\" (w 0x6000 8) x3=0x1 x6=0x6000"}, new String[]{load, "\"str x3, [x6]\" (w 0x6000 8) x3=0x2 x6=0x6000"});
+        assertHas(text, "\"ldr x3, [x1], #8\", line 2 in A, 2 in B: different memory: x3=0x1 in A, x3=0x2 in B");
+        assertFalse(text.contains("set outside"), text);
     }
 
     @Test
@@ -296,6 +362,7 @@ class TraceAnalysisTest {
                 "A goes on at 0x120005bc, B at 0x120005d4. They meet again after 6 instruction(s) in A and 0 in B");
         assertHas(compare("crc-hell", "crc-hello"), "They meet again after 0 instruction(s) in A and 6 in B");
         assertHas(compare("crc-hello", "vm"), "0 are on the same path", "They do not meet again: A ends after 38 instruction(s), B after 300");
+        assertFalse(compare("crc-hello", "vm").contains("All values are the same"));
         assertThrows(IOException.class, () -> compare("vm", "vm-32"));
     }
 

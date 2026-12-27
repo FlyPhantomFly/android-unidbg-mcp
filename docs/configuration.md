@@ -26,7 +26,7 @@ Or use environment variables. If you set both, the command line wins.
 | | `UNIDBG_BACKEND` | `unicorn2` | `unicorn2` or `dynarmic`, see [Choosing a backend](#choosing-a-backend) |
 | | `UNIDBG_SDK` | `23` | Android API level of the system libraries: `23` (Android 6.0) or `36` (Android 16, 64-bit libraries only) |
 | | `UNIDBG_TIME_SLICE_MS` | `1` | Milliseconds a thread runs before another thread or a pending timer signal may run; `0` turns preemption off |
-| | `UNIDBG_TRACE_DIR` | temporary directory | Where `trace_to_file` and `save_memory` put their files, and the only place `load_memory` reads from. Created if missing |
+| | `UNIDBG_TRACE_DIR` | temporary directory | Where `trace_to_file` and `save_memory` put their files, and the only place `load_memory` and the trace tools read from. Created if missing |
 
 For example:
 
@@ -164,7 +164,7 @@ The project is tested on Linux x86_64 only, with Java 11, 17, 21 and 25.
 - It has no login. Any program on your machine can use it.
 - unidbg is not a sandbox. Loading a library already runs some of its code. Use a
   disposable virtual machine for anything you don't trust.
-- `load_memory` reads files only from the directory in `UNIDBG_TRACE_DIR`, or the
+- `load_memory` and the tools that read traces take files only from the directory in `UNIDBG_TRACE_DIR`, or the
   temporary directory if that is not set, and `save_memory` writes only there.
   `load_library` can load a library from anywhere.
 - Trace files and saved memory can contain keys and other secrets from the emulated memory. Only

@@ -182,10 +182,10 @@ Start a trace, then make the call. The trace ends when the call does.
 | `compare_traces` | `file_a`, `file_b` | Shows where two traces take different paths, and where different data comes in |
 | `find_value_origin` | `file_name`, `register` or `address`; *`size`* (8), *`line`* (the last), *`follow_addresses`* (`false`), *`max_steps`* (40) | Follows a value back to the input, constants and calls it was made from. 64-bit only |
 
-`trace_code`, `trace_read` and `trace_write` deliver events through `poll_events`. `break_on` also pauses the
-call when that address is executed, read or written. At most 10,000 unread events
-are held. After that, new trace entries are dropped, and `poll_events` says how
-many.
+`trace_code`, `trace_read` and `trace_write` deliver events through
+`poll_events`. `break_on` also pauses the call when that address is executed, read or
+written. At most 10,000 unread events are held. After that, new trace entries are
+dropped, and `poll_events` says how many.
 
 `trace_to_file` has no such limit, up to 100 million instructions. When the call
 ends, its result gives the path of the file and the code that ran most. There are
@@ -196,9 +196,9 @@ two formats:
 | `text` | 100 to 150 bytes | One line per instruction, easy to search with `grep` |
 | `ktr` | About 45 bytes | For KernelTrace's viewer Cortex. Needs a 64-bit target and `module_name` |
 
-The last three tools read `text` files, and only from the directory that
-`trace_to_file` writes to. `find_value_origin` does not follow branches: a value
-that only decided which way the code went is not listed.
+`summarize_trace`, `compare_traces` and `find_value_origin` read `text` files, and
+only from the directory that `trace_to_file` writes to. `find_value_origin` does not
+follow branches: a value that only decided which way the code went is not listed.
 
 The server never deletes these files. By default they go to the temporary
 directory, which many systems keep in memory. For long traces, set

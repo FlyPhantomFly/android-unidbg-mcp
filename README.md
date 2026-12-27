@@ -96,7 +96,7 @@ There are 59, all described in [Tools](docs/tools.md):
 | Calling | Call functions by name or address, with numbers, text, bytes or Java objects |
 | Breakpoints and stepping | Pause anywhere, then go on by instruction, block or function |
 | Hooks | Log each call of a function, with its arguments and result, without pausing |
-| Tracing | Record executed instructions and memory accesses, as events or to a file |
+| Tracing | Record executed instructions and memory accesses, as events or to a file; summarize a recording, compare two, or follow a result back to its input |
 | Modules and symbols | List libraries, exports and native Java methods |
 | Java answers | See which Java methods the library called that unidbg cannot answer, and give them the device's values |
 | Memory and registers | Read, write, search and allocate memory; copy it to and from files; read and change registers |

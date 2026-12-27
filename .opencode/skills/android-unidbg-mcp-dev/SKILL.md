@@ -37,7 +37,7 @@ A fix in `com/github/unidbg/mcp` for something upstream also has gets a `LOCAL U
 
 ## Test
 
-Unit tests for code that needs no emulator go in `src/test/java` (JUnit 5: 6 needs Java 17); `./mvnw test`, and `clean package` runs them too. Add a probe case that **fails on the previous release**, and confirm that it does. Then run all cases on both backends:
+Unit tests for code that needs no emulator go in `src/test/java` (JUnit 5: 6 needs Java 17); `./mvnw test`, and `clean package` runs them too. `TraceAnalysisTest` works on recorded traces in `src/test/resources/traces`; `functions.c` there is their source, and new ones must be recorded, not written by hand. After a pin bump, check that unidbg still prints trace lines the same way: the `trace_analysis` probe case shows it. Add a probe case that **fails on the previous release**, and confirm that it does. Then run all cases on both backends:
 
 ```bash
 P=.opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py

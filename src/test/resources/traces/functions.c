@@ -1,3 +1,7 @@
+/* The source of the traces in this directory. They were recorded with trace_to_file and module_name; the second part is a library of
+   its own, for misc.txt and sort.txt. Built with NDK 29:
+   clang --target=aarch64-linux-android24 (or armv7a-linux-androideabi24) -O2 -shared -fPIC, and for the first part also
+   -nostdlib -fno-vectorize -fno-slp-vectorize -fno-unroll-loops. crc_init ran before crc. */
 #include <stdint.h>
 #include <stddef.h>
 static const uint8_t sbox[256]={
@@ -25,3 +29,20 @@ dec:n--;NEXT;
 jnz:{int8_t d=(int8_t)*pc++;if(n)pc+=d;NEXT;}
 halt:return acc;}
 __attribute__((visibility("default"),noinline)) int nest(int a,int b){volatile int t=0;for(int i=0;i<a;i++)for(int j=0;j<b;j++)t+=i^j;return t;}
+
+/* ---- second library ---- */
+#include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <stdatomic.h>
+#define X __attribute__((visibility("default"),noinline))
+X int64_t ldsw(const int32_t*p,int i){int64_t t=0;for(int k=0;k<4;k++)t+=p[(i+k)&3];return t;}
+static int tab[4]={-1,2,-3,4};
+X int64_t misc(const char*s){char b[300];memset(b,0,sizeof b);int n=strlen(s);memcpy(b,s,n);_Atomic int a=n;atomic_fetch_add(&a,5);unsigned v=0;for(int i=0;i<256;i++)v+=(unsigned char)b[i];
+ int m=n>3?n:3;int64_t r=ldsw(tab,a)+m;char o[64];snprintf(o,64,"%d-%s",(int)r,s);return v*31+r+(o[0]==0)+(getpid()?1:0)+strlen(o);}
+X uint32_t neon(const uint8_t*p){uint32_t t=0;uint8_t o[64];for(int i=0;i<64;i++)o[i]=p[i&7]^(i*3);for(int i=0;i<64;i++)t+=o[i]*i;return t;}
+X uint32_t tea(uint32_t a,uint32_t b){uint32_t s=0;for(int i=0;i<32;i++){s+=0x9e3779b9;a+=((b<<4)+1)^(b+s)^((b>>5)+2);b+=((a<<4)+3)^(a+s)^((a>>5)+4);}return a^b;}
+static int cmp(const void*a,const void*b){return *(int*)a-*(int*)b;}
+X int srt(int n){int v[16];for(int i=0;i<16;i++)v[i]=(i*n+7)%23;qsort(v,16,4,cmp);return v[3]*100+v[12];}

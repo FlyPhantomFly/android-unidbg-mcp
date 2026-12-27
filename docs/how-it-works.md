@@ -5,7 +5,7 @@ piece of Android code running on your computer. You don't need it to get started
 but it helps when something pauses, times out or gives a result you didn't
 expect.
 
-It describes version 1.13.0. To install the server, see
+It describes version 1.14.0. To install the server, see
 [Getting started](getting-started.md). For a list of every tool, see
 [Tools](tools.md).
 
@@ -340,6 +340,8 @@ range of addresses. Start the trace, then make the call. The trace ends with it.
   10,000 unread events; beyond that it drops new trace entries and tells you how
   many.
 - `trace_to_file` writes the instructions to a file. Use it for anything longer.
+  `summarize_trace`, `compare_traces` and `find_value_origin` then read the file
+  for you.
   The result of the call names the file and shows which code ran most:
 
 ```
