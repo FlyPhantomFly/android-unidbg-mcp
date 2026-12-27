@@ -67,6 +67,8 @@ You can add optional lines:
 |---|---|
 | `UNIDBG_APK=/home/you/apps/app.apk` | The app's APK. `UNIDBG_LIB` can then be just the library's name, such as `libfoo.so`. See [Loading from an APK](tools.md#loading-from-an-apk) |
 | `UNIDBG_BACKEND=dynarmic` | Use Dynarmic in place of Unicorn2. See [Choosing a backend](configuration.md#choosing-a-backend) |
+| `UNIDBG_SDK=36` | Use Android 16 system libraries (64-bit libraries); default is SDK 23 |
+| `UNIDBG_TIME_SLICE_MS=5` | How long a thread runs before another gets a turn; default 1, 0 disables preemption |
 | `UNIDBG_TRACE_DIR=/a/directory/on/disk` | Where `trace_to_file` and `save_memory` put their files, and the only place `load_memory` reads from. The default is the temporary directory, which may be in memory |
 
 Next, open `~/.config/systemd/user/unidbg-mcp@.service.d/override.conf`. It names

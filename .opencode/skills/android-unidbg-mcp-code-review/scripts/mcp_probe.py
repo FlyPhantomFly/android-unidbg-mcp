@@ -422,9 +422,21 @@ def bad_input(s):
 
 
 def failed_malloc(s):
-    r = s.tool("allocate_memory", size=2147483647) or ""
+    # Since unidbg 4e319516 libc malloc allocates 2 GiB, but Memory.mmap(int, int) still overflows beyond 2 GiB.
+    r = s.tool("allocate_memory", size=2147483647, runtime=True) or ""
     listed = s.tool("list_allocations") or ""
     return "Failed" in r and "No active" in listed and "0x2a" in (s.atol() or ""), f"{r!r}, then {listed[:40]!r}"
+
+
+def large_malloc(s):
+    """Libc malloc can allocate 2 GiB and free it, without leaving an allocation behind."""
+    r = s.tool("allocate_memory", size=2147483647) or ""
+    m = re.search(r"0x\w+", r)
+    listed = s.tool("list_allocations") or ""
+    freed = s.tool("free_memory", address=m[0]) if m else ""
+    after = s.tool("list_allocations") or ""
+    return (m is not None and "2147483647 bytes, malloc" in r and "1 active" in listed and
+            "Freed" in freed and "No active" in after and "0x2a" in (s.atol() or "")), f"{r!r}, {listed[:60]!r}, {freed!r}, {after[:40]!r}"
 
 
 def wide_search(s):
@@ -568,12 +580,19 @@ def jni(s):
 
 def bad_config(a):
     """Configuration errors exit with 2, which the systemd unit does not retry."""
-    def code(lib, port, backend):
-        return subprocess.run([a.java, "-jar", a.jar, lib, port], env={**os.environ, "UNIDBG_BACKEND": backend}, stdin=subprocess.DEVNULL,
+    def code(lib, port, backend, **extra):
+        env = {k: v for k, v in os.environ.items() if k not in ("UNIDBG_SDK", "UNIDBG_TIME_SLICE_MS")}
+        env.update({"UNIDBG_BACKEND": backend}, **extra)
+        return subprocess.run([a.java, "-jar", a.jar, lib, port], env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode
     got = [code("/nonexistent.so", "1", a.backend), code(a.jar, "1", a.backend), code(a.lib, "x", a.backend),
-           code(a.lib, "99999", a.backend), code(a.lib, "1", "x")]
-    return got == [2] * 5, f"missing library, not ELF, bad port, port out of range, bad backend -> {got}"
+           code(a.lib, "99999", a.backend), code(a.lib, "1", "x"),
+           code(a.lib, "1", a.backend, UNIDBG_SDK="x"), code(a.lib, "1", a.backend, UNIDBG_TIME_SLICE_MS="-1"),
+           code(a.lib, "1", a.backend, UNIDBG_TIME_SLICE_MS="abc")]
+    lib32 = os.path.join(os.path.abspath(os.path.expanduser(a.jna)), "armeabi-v7a", "libjnidispatch.so")
+    if os.path.exists(lib32):
+        got.append(code(lib32, "1", a.backend, UNIDBG_SDK="36"))
+    return got == [2] * len(got), f"missing library, not ELF, bad port, port out of range, bad backend, bad sdk/slice, 32-bit sdk36 -> {got}"
 
 
 def null_call(s):
@@ -677,6 +696,14 @@ def version(s):
     return bool(re.match(r"\d+\.\d+\.\d+", v)) and v != "1.0.0" and f"unidbg-mcp {v}" in s.tool("check_connection"), f"serverInfo says {v}"
 
 
+def sdk36(a):
+    """UNIDBG_SDK=36 selects the 64-bit Android 16 system libraries."""
+    with Server(argparse.Namespace(**{**vars(a), "env": {"UNIDBG_SDK": "36"}})) as s:
+        line = (s.tool("check_connection") or "").splitlines()
+        r = s.atol() or ""
+        return bool(line) and "ARM64" in line[0] and "0x2a" in r, f"{line[0] if line else None!r}, atol -> {r!r}"
+
+
 def stop_alloc(s):
     """allocate_memory and free_memory call malloc and free, so they can pause and must be stoppable. Traces survive them."""
     c = dict(module_name="libc.so")
@@ -744,6 +771,31 @@ def protocol(s):
             notified.append(b"notifications/message" in data)
     want = [-32601, -32602, -32602, -32602, -32602, -32602, "ok", "ok"]
     return got == want and notified == [True, False], f"{got}, notified at info/error: {notified}"
+
+
+def preemption(s):
+    """A spinning call gives another thread a turn, also when called by a debugger tool."""
+    c = dict(module_name="libc.so")
+    call = lambda f, timeout, *a: s.tool("call_symbol", timeout, symbol_name=f, args=list(a), **c)
+    buf = int(re.search(r"0x\w+", s.tool("allocate_memory", size=64, data="00" * 64))[0], 16)
+    flag = hex(buf + 32)
+    spinner, setter = s.sym("abs"), s.sym("labs")
+    for i, x in enumerate(("mov w1, #1", "str w1, [x0]", "mov x0, #0", "ret")):
+        s.tool("patch", address=hex(setter + 4 * i), assembly=x)
+    for i, x in enumerate(("ldrb w1, [x0]", f"cbz w1, #{hex(spinner)}", "mov x0, #42", "ret")):
+        s.tool("patch", address=hex(spinner + 4 * i), assembly=x)
+    created = call("pthread_create", 20, hex(buf), "null", hex(setter), flag) or ""
+    if not created.startswith("ret=0x0"):
+        return False, f"pthread_create: {created!r}"
+    start = time.time()
+    spin = call("abs", 6, flag)
+    took = time.time() - start
+    if spin is None:
+        return False, f"spinning call did not return within 6s"
+    handle = re.findall(r"0x\w+", s.tool("read_typed", address=hex(buf), type="pointer") or "")
+    joined = call("pthread_join", 8, handle[1], "null") if len(handle) > 1 else ""
+    return ("ret=0x2a" in spin and "ret=0x0" in (joined or "") and "0x2a" in (s.atol() or "")), \
+        f"spin={spin.strip()!r} in {took:.2f}s, join={joined!r}"
 
 
 def threads(s):
@@ -1340,6 +1392,41 @@ def reset_busy(s):
     return all(ok) and not wrong and "0x2a" in s.atol(), f"{sum(ok)} resets, {len(calls)} calls meanwhile, {refused} refused as busy, wrong: {wrong[:2]}"
 
 
+def reserved_snapshot(s):
+    """PROT_NONE anonymous mappings are reservations without backend memory, and snapshots restore them."""
+    c = dict(module_name="libc.so")
+    call = lambda f, *a: s.tool("call_symbol", 20, symbol_name=f, args=list(a), **c) or ""
+    m = re.search(r"ret=0x([0-9a-f]+)", call("mmap", "0", "0x3000", "0", "0x22", "0", "0"))
+    if not m:
+        return False, "mmap PROT_NONE failed"
+    r = int(m[1], 16)
+    def region():
+        for line in (s.tool("list_memory_map") or "").splitlines():
+            row = re.match(r"0x([0-9a-f]+)-0x([0-9a-f]+)", line)
+            if row and int(row[1], 16) <= r < int(row[2], 16):
+                return line
+        return None
+    maps = lambda: [line for line in (s.tool("list_memory_map") or "").splitlines() if line.startswith("0x")]
+    before = maps()
+    line = region()
+    ok = line is not None and line.endswith("---")
+    saved = s.tool("save_snapshot", 20) or ""
+    ok = ok and saved.startswith("Saved")
+    prot = call("mprotect", hex(r), "0x1000", "3")
+    write = s.tool("write_memory", address=hex(r), hex_bytes="deadbeef") or ""
+    read = s.tool("read_memory", address=hex(r), size=4) or ""
+    ok = ok and "ret=0x0" in prot and "Written" in write and "deadbeef" in read.replace(" ", "").lower()
+    restored = s.tool("restore_snapshot", 20) or ""
+    same_maps = maps() == before
+    ok = ok and restored.startswith("Restored") and same_maps
+    ok = ok and "ret=0x0" in call("mprotect", hex(r), "0x1000", "3")
+    read = s.tool("read_memory", address=hex(r), size=4) or ""
+    ok = ok and "00000000" in read.replace(" ", "").lower()
+    failed = s.tool("read_memory", address=hex(r + 0x1000), size=4) or ""
+    ok = ok and "Failed" in failed
+    return ok, f"reservation {line!r}, saved={saved[:40]!r}, restored={restored[:40]!r}, maps equal={same_maps}"
+
+
 def snapshot(s):
     """restore_snapshot undoes everything native: memory, code, heap, mappings, protections, threads, locks. Any number of times."""
     c = dict(module_name="libc.so")
@@ -1792,18 +1879,18 @@ def main():
     a.jar, a.lib = os.path.abspath(a.jar), os.path.abspath(a.lib)
     a.apk_sample = os.path.abspath(os.path.expanduser(a.apk_sample or os.path.join(a.jna, "..", "apk", "with_resources.apk")))
     cases = [catalog, call, loopback_only, web_origin, assemble_address, step_out_late, slow_tool, memory_edges, odd_values, unknown_params, call_data, patch_after_run, breakpoint_twice, patch_breakpoint, busy_pauses,
-             breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc,
+             breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc, large_malloc,
              wide_search, leftover_stop, late_resume, stop_call, memory_trace, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
-             protocol, mcp_endpoint, threads, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
+             protocol, mcp_endpoint, threads, preemption, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
              lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr,
-             reset, load_other, reset_busy, snapshot, snapshot_speed, hooks, hooks_busy, hook_speed, memory_file, java_answers]
+             reset, load_other, reset_busy, snapshot, reserved_snapshot, snapshot_speed, hooks, hooks_busy, hook_speed, memory_file, java_answers]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 
     jna = lambda abi: os.path.join(os.path.abspath(os.path.expanduser(a.jna)), abi, "libjnidispatch.so")
     jobs = [(c.__name__, c, a.lib) for c in cases]
-    jobs += [("bad_config", bad_config, None), ("snapshot_memory", snapshot_memory, None), ("memory_file_dir", memory_file_dir, None), ("apk", apk, None), ("arm32", arm32, jna("armeabi-v7a")),
+    jobs += [("bad_config", bad_config, None), ("sdk36", sdk36, None), ("snapshot_memory", snapshot_memory, None), ("memory_file_dir", memory_file_dir, None), ("apk", apk, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
     jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, memory_trace, jni_natives, trace_file, temporary_over_permanent, pointer_depth,
                                                                            lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, hooks, hooks_busy, memory_file, java_answers)]

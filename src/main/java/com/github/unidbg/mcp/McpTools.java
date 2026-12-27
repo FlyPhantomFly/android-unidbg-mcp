@@ -2463,6 +2463,24 @@ public class McpTools {
         return withSummaries(runFunction(address, args));
     }
 
+    /**
+     * LOCAL UB-34: unidbg's run limiter does not preempt while the debugger counts as debugging, and the debugger's own
+     * loop also serves the tools. Guest code that a tool runs must not leave it that way, or a spinning call never gives
+     * another thread or signal a turn.
+     */
+    private <T> T withoutDebugging(Callable<T> call) throws Exception {
+        Field debugging = AbstractARMDebugger.class.getDeclaredField("debugging");
+        debugging.setAccessible(true);
+        Object debugger = emulator.attach();
+        boolean wasDebugging = debugging.getBoolean(debugger);
+        debugging.setBoolean(debugger, false);
+        try {
+            return call.call();
+        } finally {
+            debugging.setBoolean(debugger, wasDebugging);
+        }
+    }
+
     /** Adds what trace_to_file and the hooks recorded during the call. */
     private JSONObject withSummaries(JSONObject result) {
         if (traceFileSummary != null) {
@@ -2517,7 +2535,7 @@ public class McpTools {
         try {
             calling = true;
             server.takeEmulateFailure();
-            Number result = Module.emulateFunction(emulator, address, funcArgs);
+            Number result = withoutDebugging(() -> Module.emulateFunction(emulator, address, funcArgs));
             if (server.isStopRequested()) {
                 return stoppedResult();
             }
@@ -2854,7 +2872,10 @@ public class McpTools {
         JSONObject result;
         try {
             calling = true;
-            server.runCustomTool(toolArgs);
+            withoutDebugging(() -> {
+                server.runCustomTool(toolArgs);
+                return null;
+            });
             result = server.isStopRequested() ? stoppedResult() : textResult(tool.name + " completed.");
         } catch (Exception e) {
             result = server.isStopRequested() ? stoppedResult() : errorResult(tool.name + " FAILED: " + e);
@@ -2972,7 +2993,9 @@ public class McpTools {
         }
         try {
             calling |= !runtime; // malloc is a call too: it can pause, and stop_execution must be able to end it
-            MemoryBlock block = emulator.getMemory().malloc(size, runtime);
+            final int allocationSize = size;
+            final boolean mmap = runtime;
+            MemoryBlock block = withoutDebugging(() -> emulator.getMemory().malloc(allocationSize, mmap));
             if (!runtime && server.isStopRequested()) {
                 return stoppedResult();
             }
@@ -3017,7 +3040,10 @@ public class McpTools {
         }
         try {
             calling |= !alloc.runtime;
-            alloc.block.free();
+            withoutDebugging(() -> {
+                alloc.block.free();
+                return null;
+            });
             if (!alloc.runtime && server.isStopRequested()) {
                 return stoppedResult();
             }

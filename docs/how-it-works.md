@@ -5,7 +5,7 @@ piece of Android code running on your computer. You don't need it to get started
 but it helps when something pauses, times out or gives a result you didn't
 expect.
 
-It describes version 1.12.0. To install the server, see
+It describes version 1.13.0. To install the server, see
 [Getting started](getting-started.md). For a list of every tool, see
 [Tools](tools.md).
 
@@ -74,8 +74,9 @@ When you run `java -jar unidbg-mcp-<version>.jar /path/to/libfoo.so`, the server
    the package name, finds the library inside the APK, and names the process after
    the package, as Android does.
 2. Loads your library, along with the Android system libraries it needs, such as
-   `libc.so`. These come with unidbg, in their Android 6.0 (API 23) versions. With
-   an APK, the app's own libraries it needs come from the APK.
+   `libc.so`. By default these come with unidbg, in their Android 6.0 (API 23)
+   versions. `UNIDBG_SDK=36` selects Android 16 (API 36) system libraries for
+   64-bit libraries. With an APK, the app's own libraries it needs come from the APK.
 3. Runs `JNI_OnLoad` if the library has one. Android does the same when an app
    loads a library, and many libraries use it to set themselves up.
 4. Starts listening on `127.0.0.1`, port 9239 unless you chose another.
@@ -385,5 +386,8 @@ Use a disposable virtual machine for malware.
 **It has no login.** The server accepts connections only from your own machine
 and rejects requests from web pages, but any program you run can use it.
 
-**Threads take turns.** If the library starts a thread, that thread runs only
-while a call is waiting for something. Between calls, nothing runs at all.
+**Threads take turns.** If the library starts a thread, the threads share the
+emulator in turns of a time slice (default 1 ms). A thread that spins without
+waiting is preempted, so another thread or a pending timer signal can run. With
+`UNIDBG_TIME_SLICE_MS=0` a thread runs only while a call is waiting for something.
+Between calls, nothing runs at all.

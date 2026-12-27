@@ -39,6 +39,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.concurrent.TimeUnit;
 
 public class McpServer {
 
@@ -92,14 +93,47 @@ public class McpServer {
             case "dynarmic": backend = new DynarmicFactory(false); break;
             default: throw new IllegalArgumentException("UNIDBG_BACKEND must be unicorn2 or dynarmic, not " + backendName);
         }
+        int sdk = parseSdk(System.getenv("UNIDBG_SDK"));
+        if (sdk != 23 && !is64Bit) {
+            throw new IllegalArgumentException("UNIDBG_SDK=" + sdk + " needs a 64-bit library: the system libraries of SDK " + sdk + " are for 64-bit code only");
+        }
         AndroidEmulatorBuilder builder = is64Bit ? AndroidEmulatorBuilder.for64Bit() : AndroidEmulatorBuilder.for32Bit();
         if (processName != null) {
             builder.setProcessName(processName);
         }
         AndroidEmulator emulator = builder.addBackendFactory(backend).build();
-        emulator.getMemory().setLibraryResolver(new AndroidResolver(23));
+        emulator.getMemory().setLibraryResolver(new AndroidResolver(sdk));
         emulator.getSyscallHandler().setEnableThreadDispatcher(true); // otherwise pthread_create succeeds but the thread never runs
+        emulator.getThreadDispatcher().setTimeSlice(parseTimeSliceMillis(System.getenv("UNIDBG_TIME_SLICE_MS")), TimeUnit.MILLISECONDS);
         return emulator;
+    }
+
+    /** @return 23 unless UNIDBG_SDK selects 36 */
+    static int parseSdk(String value) {
+        if (value == null || value.trim().isEmpty()) {
+            return 23;
+        }
+        switch (value.trim()) {
+            case "23": return 23;
+            case "36": return 36;
+            default: throw new IllegalArgumentException("UNIDBG_SDK must be 23 or 36, not " + value);
+        }
+    }
+
+    /** @return the time slice of a thread in milliseconds, 1 unless UNIDBG_TIME_SLICE_MS overrides it, 0 to disable */
+    static long parseTimeSliceMillis(String value) {
+        if (value == null || value.trim().isEmpty()) {
+            return 1;
+        }
+        try {
+            long millis = Long.parseLong(value.trim());
+            if (millis < 0) {
+                throw new NumberFormatException();
+            }
+            return millis;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("UNIDBG_TIME_SLICE_MS must be a non-negative whole number of milliseconds, not " + value);
+        }
     }
 
     private static Object jniArgument(VM vm, String arg) {

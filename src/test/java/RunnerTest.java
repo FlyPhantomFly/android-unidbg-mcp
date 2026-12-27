@@ -101,6 +101,24 @@ class RunnerTest {
     }
 
     @Test
+    void settings() {
+        assertEquals(23, McpServer.parseSdk(null));
+        assertEquals(23, McpServer.parseSdk(" "));
+        assertEquals(23, McpServer.parseSdk(" 23 "));
+        assertEquals(36, McpServer.parseSdk("36"));
+        for (String bad : new String[]{"0", "24", "36x", "arm64"}) {
+            assertThrows(IllegalArgumentException.class, () -> McpServer.parseSdk(bad), bad);
+        }
+        assertEquals(1, McpServer.parseTimeSliceMillis(null));
+        assertEquals(1, McpServer.parseTimeSliceMillis(" "));
+        assertEquals(0, McpServer.parseTimeSliceMillis("0"));
+        assertEquals(5, McpServer.parseTimeSliceMillis(" 5 "));
+        for (String bad : new String[]{"-1", "1.5", "abc", "99999999999999999999999999"}) {
+            assertThrows(IllegalArgumentException.class, () -> McpServer.parseTimeSliceMillis(bad), bad);
+        }
+    }
+
+    @Test
     void librarySpecRefusals(@TempDir Path dir) throws IOException {
         File lib = Files.write(dir.resolve("libfoo.so"), new byte[8]).toFile();
         File apk = apk(dir, "app.apk", true);

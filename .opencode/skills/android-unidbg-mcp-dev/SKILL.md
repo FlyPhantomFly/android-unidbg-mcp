@@ -52,7 +52,7 @@ GitHub runs the unit tests and the same probe on every push to `main` and every 
 
 ## Bump the unidbg pin
 
-Reflection into unidbg internals breaks at run time, not at compile time: run the whole probe. At `b1371a6881` that hit `BaseVM.deleteLocalRefs` (gone: JNI references are per-thread frames now) and the scheduler's `taskList` (copied with `toArray()` each round, which bypassed the deadlock check). Check upstream's own `mcp` diff and `AbstractARMDebugger`, which calls this server, mirror changed dependency versions in `pom.xml`, and drop local fixes upstream now has.
+Reflection into unidbg internals breaks at run time, not at compile time: run the whole probe. At `b1371a6881` that hit `BaseVM.deleteLocalRefs` (gone: JNI references are per-thread frames now) and the scheduler's `taskList` (copied with `toArray()` each round, which bypassed the deadlock check). At `4e31951656`, `Snapshot` had to handle `MemoryMap.reserved`/`anonymous` (and `getPageAlign()` became `getPageSize()`), and the new `RunLimiter` needed UB-34's `AbstractARMDebugger.debugging` workaround around guest calls. Check upstream's own `mcp` diff and `AbstractARMDebugger`, which calls this server, mirror changed dependency versions in `pom.xml`, and drop local fixes upstream now has.
 
 ## Release (only when the user asks)
 

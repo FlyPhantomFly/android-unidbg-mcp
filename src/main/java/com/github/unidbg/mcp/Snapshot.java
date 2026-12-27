@@ -31,12 +31,16 @@ final class Snapshot {
         final long base;
         final long size;
         final int prot;
+        final boolean reserved;
+        final boolean anonymous;
         byte[] data;
 
-        Region(long base, long size, int prot) {
+        Region(long base, long size, int prot, boolean reserved, boolean anonymous) {
             this.base = base;
             this.size = size;
             this.prot = prot;
+            this.reserved = reserved;
+            this.anonymous = anonymous;
         }
     }
 
@@ -71,7 +75,7 @@ final class Snapshot {
         }
         // Allocate in Java: Dynarmic's mem_read crashes when there is not enough Java memory for its result
         for (Region region : regions.values()) {
-            region.data = new byte[(int) region.size];
+            region.data = new byte[region.reserved ? 0 : (int) region.size];
         }
         for (Region region : regions.values()) {
             for (int start = 0; start < region.data.length; start += CHUNK) {
@@ -88,7 +92,7 @@ final class Snapshot {
     }
 
     long size() {
-        return regions.values().stream().mapToLong(region -> region.size).sum();
+        return regions.values().stream().filter(region -> !region.reserved).mapToLong(region -> region.size).sum();
     }
 
     int count() {
@@ -103,16 +107,16 @@ final class Snapshot {
     private TreeMap<Long, Region> currentRegions() {
         TreeMap<Long, Region> found = new TreeMap<>(Long::compareUnsigned);
         for (MemoryMap map : memory.getMemoryMap()) {
-            found.put(map.base, new Region(map.base, map.size, map.prot));
+            found.put(map.base, new Region(map.base, map.size, map.prot, map.reserved, map.anonymous));
         }
         int readWrite = UnicornConst.UC_PROT_READ | UnicornConst.UC_PROT_WRITE;
         long end = (Long) get("brk");
         if (end > HEAP_BASE) {
-            found.putIfAbsent(HEAP_BASE, new Region(HEAP_BASE, end - HEAP_BASE, readWrite));
+            found.putIfAbsent(HEAP_BASE, new Region(HEAP_BASE, end - HEAP_BASE, readWrite, false, true));
         }
-        long stackSize = (long) Memory.STACK_SIZE_OF_MAIN_PAGE * emulator.getPageAlign(); // the rest is for threads, and there are none
+        long stackSize = (long) Memory.STACK_SIZE_OF_MAIN_PAGE * emulator.getPageSize(); // the rest is for threads, and there are none
         long stack = Memory.STACK_BASE - stackSize;
-        found.putIfAbsent(stack, new Region(stack, stackSize, readWrite));
+        found.putIfAbsent(stack, new Region(stack, stackSize, readWrite, false, true));
         return found;
     }
 
@@ -132,9 +136,11 @@ final class Snapshot {
         TreeMap<Long, Region> now = currentRegions();
         for (Region region : now.values()) {
             Region saved = regions.get(region.base);
-            if (saved == null || saved.size != region.size) {
+            if (saved == null || saved.size != region.size || saved.reserved != region.reserved) {
                 code.changed(region.base, region.base + region.size);
-                backend.mem_unmap(region.base, region.size);
+                if (!region.reserved) {
+                    backend.mem_unmap(region.base, region.size);
+                }
                 undone++;
             }
         }
@@ -142,20 +148,23 @@ final class Snapshot {
         maps.clear();
         for (Region saved : regions.values()) {
             if (listed.contains(saved.base)) {
-                maps.put(saved.base, new MemoryMap(saved.base, saved.size, saved.prot));
+                maps.put(saved.base, saved.reserved ? MemoryMap.reserve(saved.base, saved.size) :
+                        new MemoryMap(saved.base, saved.size, saved.prot, saved.anonymous));
             }
         }
         long changed = 0;
-        int page = emulator.getPageAlign();
+        int page = emulator.getPageSize();
         for (Region saved : regions.values()) {
             Region region = now.get(saved.base);
-            boolean mapped = region != null && region.size == saved.size;
-            if (!mapped) {
-                backend.mem_map(saved.base, saved.size, saved.prot);
-                undone++;
-            } else if (region.prot != saved.prot) {
-                backend.mem_protect(saved.base, saved.size, saved.prot);
-                undone++;
+            boolean mapped = region != null && region.size == saved.size && region.reserved == saved.reserved;
+            if (!saved.reserved) {
+                if (!mapped) {
+                    backend.mem_map(saved.base, saved.size, saved.prot);
+                    undone++;
+                } else if (region.prot != saved.prot) {
+                    backend.mem_protect(saved.base, saved.size, saved.prot);
+                    undone++;
+                }
             }
             for (int start = 0; start < saved.data.length; start += CHUNK) {
                 int length = Math.min(CHUNK, saved.data.length - start);

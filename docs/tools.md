@@ -371,8 +371,9 @@ They differ in what they undo:
 | Answers set with `set_java_answer` | Kept | Kept |
 
 `save_snapshot` is refused if the library has threads of its own, or if the emulator
-uses more than 512 MB. `restore_snapshot` is refused if libraries were loaded or
-unloaded since you saved.
+has more than 512 MB of backed memory mapped (`PROT_NONE` address reservations do
+not count). `restore_snapshot` is refused if libraries were loaded or unloaded since
+you saved.
 
 A snapshot needs about as much Java memory as the emulator uses. If there is not
 enough, the save is refused and the previous snapshot stays. Start Java with a larger

@@ -24,6 +24,8 @@ Or use environment variables. If you set both, the command line wins.
 | 2nd | `UNIDBG_PORT` | `9239` | The port to listen on |
 | | `UNIDBG_APK` | none | The app's APK, an absolute path. unidbg then answers package name, version and signatures from it and loads the app's libraries from it, see [Loading from an APK](tools.md#loading-from-an-apk) |
 | | `UNIDBG_BACKEND` | `unicorn2` | `unicorn2` or `dynarmic`, see [Choosing a backend](#choosing-a-backend) |
+| | `UNIDBG_SDK` | `23` | Android API level of the system libraries: `23` (Android 6.0) or `36` (Android 16, 64-bit libraries only) |
+| | `UNIDBG_TIME_SLICE_MS` | `1` | Milliseconds a thread runs before another thread or a pending timer signal may run; `0` turns preemption off |
 | | `UNIDBG_TRACE_DIR` | temporary directory | Where `trace_to_file` and `save_memory` put their files, and the only place `load_memory` reads from. Created if missing |
 
 For example:
@@ -131,10 +133,13 @@ These apply to both backends unless noted.
 
 **Threads**
 
-- Threads started by the library take turns. A new one runs only once a call waits
-  for something, such as in `pthread_join`. Between calls, nothing runs.
-- A thread that loops without ever waiting blocks the call. `stop_execution` ends
-  it.
+- Threads started by the library take turns: one runs at a time for a time slice
+  (`UNIDBG_TIME_SLICE_MS`, default 1 ms), then another thread or a pending timer
+  signal can run, also while it spins without making a system call. With
+  `UNIDBG_TIME_SLICE_MS=0`, a new thread runs only once a call waits for something,
+  such as in `pthread_join`.
+- A thread that loops forever with no other thread or timer to run blocks the call.
+  `stop_execution` ends it. Between calls, nothing runs.
 
 **Registers on 32-bit targets**
 
@@ -146,7 +151,8 @@ These apply to both backends unless noted.
   the snapshot.
 - There is one snapshot at a time. It does not include Java objects, open files or
   signal handlers, and cannot be saved while the library has threads of its own or
-  the emulator uses more than 512 MB.
+  the emulator has more than 512 MB of backed memory mapped. `PROT_NONE` address
+  reservations count only in the mapping metadata, not toward the 512 MB.
 
 The project is tested on Linux x86_64 only, with Java 11, 17, 21 and 25.
 
@@ -184,14 +190,14 @@ This is only for people who change unidbg itself. You can run the server from an
 unidbg source tree, without the jar. These commands assume that unidbg is in
 `~/github/unidbg` and this repo in `~/github/android-unidbg-mcp`.
 
-The server is written for unidbg commit `b1371a6881`, so base your changes on that
+The server is written for unidbg commit `4e31951656`, so base your changes on that
 one. With older or newer versions, it may not compile.
 
 Build unidbg once:
 
 ```bash
 cd ~/github/unidbg
-git checkout b1371a6881   # or your own branch, based on it
+git checkout 4e31951656   # or your own branch, based on it
 ./mvnw install -DskipTests -Dgpg.skip=true
 ```
 

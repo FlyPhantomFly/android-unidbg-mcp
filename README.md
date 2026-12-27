@@ -130,7 +130,7 @@ The full list is under [Limitations](docs/configuration.md#limitations).
 | `.opencode/skills/` | Agent skills for using, deploying, reviewing and changing the server; `.claude/skills/` links to them |
 
 The MCP server started as a copy of the one in unidbg, at commit `30911d7e`.
-This project now builds against unidbg `b1371a6881`. A number of bugs have been
+This project now builds against unidbg `4e31951656`. A number of bugs have been
 fixed since. The fixes are marked `LOCAL UB-nn` in the code. Some are also in
 unidbg by now, such as [local connections only](https://github.com/zhkl0228/unidbg/pull/803),
 [assembling at the right address](https://github.com/zhkl0228/unidbg/pull/804) and

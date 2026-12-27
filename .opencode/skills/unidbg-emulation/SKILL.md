@@ -5,7 +5,7 @@ description: Drive the unidbg MCP server to run Android ARM and ARM64 native cod
 
 # Emulating with the unidbg MCP server
 
-Behaviour below is that of v1.12.0 (2026-12-24). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Before v1.11.0, Dynarmic had no tracing and only `step_out`, could not stop a loop, and a bad pointer ended the server. Before v1.12.0 there are no Java answers and no `apk` for `load_library`. Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.13.0 (2026-12-26). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Before v1.11.0, Dynarmic had no tracing and only `step_out`, could not stop a loop, and a bad pointer ended the server. Before v1.12.0 there are no Java answers and no `apk` for `load_library`. Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
@@ -43,7 +43,7 @@ Older `breakpoint_hit` events stay queued until polled, so poll once after `PAUS
 | "waits for a lock that nothing can release", or (v1.4.1 and older) a call or `allocate_memory` that hangs | An earlier call was stopped or crashed while it held a lock, often inside `malloc`. `reset_emulator` (before v1.5.0: restart the slot). Until then, `allocate_memory` with `runtime: true` works. Better: let a call finish with `continue_execution` rather than stop it inside `malloc`. |
 | Dynarmic: "restart the server" at a pause | Before v1.11.0: it cannot run that instruction. Read what you need, then restart the slot. Newer versions just fail the call. |
 | The result of a call you cancelled | It arrives as `call_completed` in `poll_events`. v1.4.1 and older lost it. |
-| A thread the library started has done nothing yet | Threads run only while a call waits, e.g. in `pthread_join`. `get_threads` lists them. |
+| A thread the library started has done nothing yet | Threads run in turns of a time slice (default 1 ms), also while another thread spins; with `UNIDBG_TIME_SLICE_MS=0` they run only while a call waits, e.g. in `pthread_join`. `get_threads` lists them. |
 
 ## Arguments
 
