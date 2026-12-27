@@ -100,7 +100,7 @@ Answers stay across `reset_emulator` and `load_library` until `remove_java_answe
 ## Finding and following code (v1.4.0 and newer)
 
 - A Java native method with no `Java_...` export: `list_jni_natives` gives its address, class and signature.
-- A long run: `trace_to_file` before the call, instead of `trace_code`, whose events are dropped after 10,000. The call's result names the file and the hottest code. Search the file with `grep` rather than reading it whole: a line is 100 to 150 bytes. Delete the file afterwards; unless the slot sets `UNIDBG_TRACE_DIR`, it is in the temporary directory, which may be in memory.
+- A long run: `trace_to_file` before the call, instead of `trace_code`, whose events are dropped after 10,000. The call's result names the file and the hottest code. Then `summarize_trace` (loops, calls, dispatchers, tables, crypto constants), `compare_traces` (two inputs) and `find_value_origin` (where a result came from, 64-bit). Search the file with `grep` rather than reading it whole: a line is 100 to 150 bytes. Delete the file afterwards; unless the slot sets `UNIDBG_TRACE_DIR`, it is in the temporary directory, which may be in memory.
 
 ## Memory to and from files (v1.8.0 and newer)
 

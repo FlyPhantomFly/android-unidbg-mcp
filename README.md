@@ -89,7 +89,7 @@ If a call pauses or takes more than 30 seconds, its result arrives through
 
 ## Tools
 
-There are 56, all described in [Tools](docs/tools.md):
+There are 59, all described in [Tools](docs/tools.md):
 
 | Group | What you can do |
 |---|---|

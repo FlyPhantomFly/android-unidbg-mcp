@@ -58,6 +58,8 @@ import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -70,6 +72,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongFunction;
@@ -314,6 +317,19 @@ public class McpTools {
                 param("end", "string", "Optional. Hex end address"),
                 param("format", "string", "Optional. 'text' (default): one line per instruction with registers and memory accesses. 'ktr': KernelTrace file for Cortex; 64-bit, whole module only"),
                 param("max_instructions", "integer", "Optional. Stop recording after this many, default 1000000")));
+        tools.add(toolSchema("summarize_trace", "Find the structure in a text file of trace_to_file: loops, calls, dispatchers (interpreters, flattened code), lookup tables, and constants of known algorithms.",
+                param("file_name", "string", "Name of the trace, or its path in the directory that trace_to_file writes to")));
+        tools.add(toolSchema("compare_traces", "Compare two text files of trace_to_file, such as of two calls with different input: where they take different paths, and which instructions bring in different data.",
+                param("file_a", "string", "Name of the first trace"),
+                param("file_b", "string", "Name of the second trace")));
+        tools.add(toolSchema("find_value_origin", "Follow a register or memory back through a text file of trace_to_file, to the input, constants and calls it was made from. 64-bit only.",
+                param("file_name", "string", "Name of the trace, or its path in the directory that trace_to_file writes to"),
+                param("register", "string", "Optional. Such as x0, w8, sp, nzcv or v0. Give this, or address"),
+                param("address", "string", "Optional. Hex address of memory"),
+                param("size", "integer", "Optional. Bytes of memory, decimal, up to 4096. Default 8"),
+                param("line", "integer", "Optional. Line number in the file, as from grep -n: the value after this instruction. Default: the last line"),
+                param("follow_addresses", "boolean", "Optional. Also follow the pointers that memory was accessed with, not only table indexes. Default false"),
+                param("max_steps", "integer", "Optional. Show so many of the instructions it went through, up to 1000. Default 40. The result covers all of them")));
         tools.add(toolSchema("get_callstack", "Get call stack (backtrace) with PC, module, offset and nearest symbol."));
         tools.add(toolSchema("find_symbol", "Find symbol by name in module, or find nearest symbol to an address.",
                 param("module_name", "string", "Optional. Module name"),
@@ -865,6 +881,9 @@ public class McpTools {
             case "trace_write": return traceWrite(args);
             case "trace_code": return traceCode(args);
             case "trace_to_file": return traceToFile(args);
+            case "summarize_trace": return summarizeTrace(args);
+            case "compare_traces": return compareTraces(args);
+            case "find_value_origin": return findValueOrigin(args);
             case "get_callstack": return getCallstack();
             case "find_symbol": return findSymbol(args);
             case "read_string": return readString(args);
@@ -2067,6 +2086,86 @@ public class McpTools {
                     ". The file is complete when the call has ended.");
         } catch (Exception e) {
             return errorResult("Failed to start the trace: " + exMsg(e));
+        }
+    }
+
+    private static final int MAX_ORIGIN_SIZE = 4096;
+    private static final int MAX_ORIGIN_STEPS = 1000;
+
+    /** LOCAL EXTENSION: opens a trace to analyse. The reply has to come within 30 s, see McpServer. */
+    private TraceLog openTrace(String name, long deadline) throws IOException {
+        Path file = MemoryFile.find(name);
+        if (activeTraceFile != null && activeTraceFile.getFile().exists() && Files.isSameFile(file, activeTraceFile.getFile().toPath())) {
+            throw new IOException("the trace is still being recorded. It is complete when the call has ended");
+        }
+        return new TraceLog(file, deadline);
+    }
+
+    private static long traceDeadline() {
+        return System.nanoTime() + TimeUnit.SECONDS.toNanos(25);
+    }
+
+    /** Symbols and memory, unless the trace is of another target: then the places in the trace are all there is. */
+    private TraceSummary.Target traceTarget(TraceLog log) throws IOException {
+        Map.Entry<Long, String> first = log.firstPlace();
+        boolean same = first == null || isAt(TraceFile.describe(emulator, first.getKey()), first.getValue());
+        return new TraceSummary.Target() {
+            @Override
+            public String describe(long address) {
+                String place = log.place(address), known = same ? TraceFile.describe(emulator, address) : "0x" + Long.toHexString(address);
+                return place == null || isAt(known, place) ? known : place;
+            }
+
+            @Override
+            public byte[] read(long address, int size) {
+                return same ? readParts(address, size).get(address) : null;
+            }
+        };
+    }
+
+    private static boolean isAt(String description, String place) {
+        return description.equals(place) || description.startsWith(place + " ");
+    }
+
+    private JSONObject summarizeTrace(JSONObject args) {
+        try (TraceLog log = openTrace(args.getString("file_name"), traceDeadline())) {
+            return textResult(TraceSummary.of(log, traceTarget(log)));
+        } catch (Exception e) {
+            return errorResult("Failed to read the trace: " + exMsg(e));
+        }
+    }
+
+    private JSONObject compareTraces(JSONObject args) {
+        long deadline = traceDeadline();
+        try (TraceLog a = openTrace(args.getString("file_a"), deadline); TraceLog b = openTrace(args.getString("file_b"), deadline)) {
+            return textResult(TraceCompare.of(a, b, traceTarget(a)));
+        } catch (Exception e) {
+            return errorResult("Failed to compare the traces: " + exMsg(e));
+        }
+    }
+
+    private JSONObject findValueOrigin(JSONObject args) {
+        String register = args.getString("register");
+        if ((register == null) == (args.getString("address") == null)) {
+            return errorResult("Give either register or address.");
+        }
+        int size = args.containsKey("size") ? args.getIntValue("size") : 8;
+        int steps = args.containsKey("max_steps") ? args.getIntValue("max_steps") : 40;
+        long line = args.containsKey("line") ? args.getLongValue("line") : 0;
+        if (size < 1 || size > MAX_ORIGIN_SIZE) {
+            return errorResult("size must be between 1 and " + MAX_ORIGIN_SIZE);
+        }
+        if (steps < 1 || steps > MAX_ORIGIN_STEPS) {
+            return errorResult("max_steps must be between 1 and " + MAX_ORIGIN_STEPS);
+        }
+        if (args.containsKey("line") && line < 1) {
+            return errorResult("line must be at least 1");
+        }
+        try (TraceLog log = openTrace(args.getString("file_name"), traceDeadline())) {
+            return textResult(TraceOrigin.of(log, traceTarget(log), register, parseAddress(args.getString("address")), size, line,
+                    args.getBooleanValue("follow_addresses"), steps));
+        } catch (Exception e) {
+            return errorResult("Failed to follow the value: " + exMsg(e));
         }
     }
 

@@ -139,7 +139,7 @@ final class TraceFile implements CodeHook {
         }
         sb.append("Most executed:\n");
         for (HotSpot spot : hotSpots()) {
-            sb.append("  ").append(describe(spot.begin)).append(": ").append(spot.instructions).append(" instruction(s), ")
+            sb.append("  ").append(describe(emulator, spot.begin)).append(": ").append(spot.instructions).append(" instruction(s), ")
                     .append(spot.count).append(" time(s)\n");
         }
         return sb.toString();
@@ -187,7 +187,8 @@ final class TraceFile implements CodeHook {
         return spots.subList(0, Math.min(HOT_SPOTS, spots.size()));
     }
 
-    private String describe(long address) {
+    /** Its module and offset, and the function if it is known. */
+    static String describe(Emulator<?> emulator, long address) {
         Module module = emulator.getMemory().findModuleByAddress(address);
         if (module == null) {
             return "0x" + Long.toHexString(address);

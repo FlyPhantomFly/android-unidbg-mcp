@@ -146,7 +146,7 @@ final class MemoryFile {
     }
 
     /** Links must not lead out of the directory either. The reply is the same for a file elsewhere, to not tell whether it exists. */
-    private static Path find(String name) throws IOException {
+    static Path find(String name) throws IOException {
         Path directory = directory();
         try {
             Path file = directory.resolve(name).toRealPath();

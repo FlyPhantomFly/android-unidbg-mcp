@@ -954,6 +954,7 @@ public class McpServer {
                 "- allocate_memory: malloc when stopped (efficient), mmap when running (page-aligned). free_memory to release.\n" +
                 "- Large data: save_memory and load_memory copy between memory and a file, instead of hex in the conversation.\n" +
                 "- To see who calls a function, with what and what it returns: add_hook, call, read_hook_log. It does not pause, unlike a breakpoint.\n" +
+                "- To understand an algorithm: trace_to_file, call, then summarize_trace, find_value_origin for the result, and compare_traces for two inputs.\n" +
                 "- To try many inputs from the same state: save_snapshot, call, restore_snapshot, call, ...\n" +
                 (canSwitchTarget() ? "- reset_emulator starts afresh with the same library, load_library with another one, or one from an APK (apk). Both discard breakpoints, patches and memory.\n" : "") +
                 (mcpTools.hasHostTool("set_java_answer") ? "- A call that fails on a Java method names its signature. list_java_calls lists them; set_java_answer gives the device's value " +

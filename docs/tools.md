@@ -1,6 +1,6 @@
 # Tools
 
-This is the reference for all 56 tools. Your agent already knows their names and
+This is the reference for all 59 tools. Your agent already knows their names and
 parameters, because the server tells it. Use this page to see what is possible,
 or to check what the agent is doing.
 
@@ -178,8 +178,11 @@ Start a trace, then make the call. The trace ends when the call does.
 | `trace_read` | `begin`, `end`, *`break_on`* | Reports reads of that memory, with the instruction responsible |
 | `trace_write` | `begin`, `end`, *`break_on`* | Reports writes to that memory, likewise |
 | `trace_to_file` | `module_name`, or `begin` and `end`; *`format`* (`text`), *`max_instructions`* (1000000) | Writes every instruction executed to a file |
+| `summarize_trace` | `file_name` | Finds the loops, calls, dispatchers, lookup tables and known crypto constants in a trace |
+| `compare_traces` | `file_a`, `file_b` | Shows where two traces take different paths, and where different data comes in |
+| `find_value_origin` | `file_name`, `register` or `address`; *`size`* (8), *`line`* (the last), *`follow_addresses`* (`false`), *`max_steps`* (40) | Follows a value back to the input, constants and calls it was made from. 64-bit only |
 
-The first three deliver events through `poll_events`. `break_on` also pauses the
+`trace_code`, `trace_read` and `trace_write` deliver events through `poll_events`. `break_on` also pauses the
 call when that address is executed, read or written. At most 10,000 unread events
 are held. After that, new trace entries are dropped, and `poll_events` says how
 many.
@@ -192,6 +195,10 @@ two formats:
 |---|---|---|
 | `text` | 100 to 150 bytes | One line per instruction, easy to search with `grep` |
 | `ktr` | About 45 bytes | For KernelTrace's viewer Cortex. Needs a 64-bit target and `module_name` |
+
+The last three tools read `text` files, and only from the directory that
+`trace_to_file` writes to. `find_value_origin` does not follow branches: a value
+that only decided which way the code went is not listed.
 
 The server never deletes these files. By default they go to the temporary
 directory, which many systems keep in memory. For long traces, set

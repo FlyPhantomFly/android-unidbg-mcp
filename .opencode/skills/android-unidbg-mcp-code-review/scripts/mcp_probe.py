@@ -80,7 +80,7 @@ class Server:
 
 def catalog(s):
     n = len(s.rpc("tools/list")["result"]["tools"])
-    return n == 56, f"{n} tools (README says 56)"
+    return n == 59, f"{n} tools (README says 59)"
 
 
 def call(s):
@@ -1179,6 +1179,40 @@ def undefined_instruction(s):
     return all(seen), f"ended twice, null read: {seen}"
 
 
+def trace_analysis(s):
+    """What the three tools say about real traces of libc."""
+    def record(text):
+        s.tool("trace_to_file", module_name="libc.so")
+        r = s.tool("call_symbol", module_name="libc.so", symbol_name="atol", args=["s:" + text])
+        return os.path.basename(re.search(r"Trace: ([^ ]+)", r)[1])
+    is32 = "r1=" in s.atol()
+    a, b, c = record("4217"), record("4237"), record("42")
+    summary = s.tool("summarize_trace", file_name=a) or ""
+    seen = {"summary": f"{32 if is32 else 64}-bit, from libc.so+0x" in summary and ("<atoi>" if is32 else "<atol>") in summary and "Loops, by" in summary,
+            "same": "Both take the same path.\nAll values are the same." in (s.tool("compare_traces", file_a=a, file_b=a) or "")}
+    digits = s.tool("compare_traces", file_a=a, file_b=b) or ""
+    seen["values"] = "Both take the same path." in digits and "=0x31 " in digits and "=0x33 " in digits and "comes in at" in digits
+    seen["paths"] = "Different paths:" in (s.tool("compare_traces", file_a=a, file_b=c) or "")
+    origin = s.tool("find_value_origin", file_name=a, **({"register": "x0"} if not is32 else {"register": "r0"})) or ""
+    seen["origin"] = "64-bit" in origin if is32 else '4 byte(s) = 34323137 "4217": not written in the trace' in origin and "outside" not in origin
+    # Refused: other files, wrong arguments, a trace that is still being recorded
+    refused = [s.tool("summarize_trace", file_name="/etc/passwd"), s.tool("summarize_trace", file_name="nope.txt"), s.tool("find_value_origin", file_name=a),
+               s.tool("find_value_origin", file_name=a, register="x0", address="0x10"), s.tool("find_value_origin", file_name=a, register="x0", line=0),
+               s.tool("find_value_origin", file_name=a, address="0x10", size=0), s.tool("find_value_origin", file_name=a, register="x0", max_steps=100000)]
+    seen["refused"] = all(r and "instructions at" not in r and "comes from" not in r for r in refused)
+    s.tool("add_breakpoint_by_symbol", module_name="libc.so", symbol_name="strtol", temporary=True)
+    path = os.path.basename(re.search(r" to ([^ ]+\.txt)", s.tool("trace_to_file", module_name="libc.so"))[1])
+    s.atol()
+    seen["recording"] = "still being recorded" in (s.tool("summarize_trace", file_name=path) or "")
+    seen["paused"] = s.tool("summarize_trace", file_name=a) == summary  # another trace can be read meanwhile
+    s.tool("continue_execution")
+    seen["result"] = "0x2a" in s.drain() and "instructions at" in (s.tool("summarize_trace", file_name=path) or "")
+    s.tool("trace_to_file", module_name="libc.so", format="ktr")
+    r = s.atol()
+    seen["ktr"] = is32 or "ktr file" in (s.tool("summarize_trace", file_name=os.path.basename(re.search(r"Trace: ([^ ]+)", r)[1])) or "")
+    return all(seen.values()), f"wrong: {[k for k, v in seen.items() if not v]}"
+
+
 def trace_resume(s):
     """Changes while paused make unidbg visit an instruction twice. trace_code must record it once and break_on stop there once."""
     f, arm = s.sym("getpid"), s.sym("atol") % 2
@@ -1882,7 +1916,7 @@ def main():
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc, large_malloc,
              wide_search, leftover_stop, late_resume, stop_call, memory_trace, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
-             protocol, mcp_endpoint, threads, preemption, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
+             protocol, mcp_endpoint, threads, preemption, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, trace_analysis, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
              lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr,
              reset, load_other, reset_busy, snapshot, reserved_snapshot, snapshot_speed, hooks, hooks_busy, hook_speed, memory_file, java_answers]
     if not a.skip_pipe:
@@ -1892,7 +1926,7 @@ def main():
     jobs = [(c.__name__, c, a.lib) for c in cases]
     jobs += [("bad_config", bad_config, None), ("sdk36", sdk36, None), ("snapshot_memory", snapshot_memory, None), ("memory_file_dir", memory_file_dir, None), ("apk", apk, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
-    jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, memory_trace, jni_natives, trace_file, temporary_over_permanent, pointer_depth,
+    jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, memory_trace, jni_natives, trace_file, trace_analysis, temporary_over_permanent, pointer_depth,
                                                                            lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, hooks, hooks_busy, memory_file, java_answers)]
     jobs.append(("load_hangs", load_hangs, jna("arm64-v8a")))
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]

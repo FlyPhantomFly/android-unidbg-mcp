@@ -199,5 +199,5 @@ Open anything you don't trust in a disposable virtual machine.
 
 - [How it works](how-it-works.md) explains pauses, events and offsets.
 - [Guides](guides.md) shows how to do common jobs.
-- [Tools](tools.md) describes all 56 tools.
+- [Tools](tools.md) describes all 59 tools.
 - [Running it as a service](unidbg-mcp-setup.md) keeps the server running for you.
