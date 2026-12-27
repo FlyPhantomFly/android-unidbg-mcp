@@ -26,6 +26,8 @@ jobs:
         with:
           distribution: temurin
           java-version: ${{ matrix.java }}
+      - name: Stated counts match the code
+        run: python3 .opencode/skills/unidbg-mcp-count-sync/scripts/check_counts.py --no-github
       # Not setup-java's own cache: it needs an identical pom.xml, so every
       # version change downloaded everything again.
       - uses: actions/cache@v6
