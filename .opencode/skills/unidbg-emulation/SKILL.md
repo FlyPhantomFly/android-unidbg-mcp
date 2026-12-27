@@ -13,6 +13,8 @@ Behaviour below is that of v1.13.0 (2026-12-26). `check_connection` shows the se
 2. `list_modules`: take the target's base from here. Only offsets carry over between unidbg, IDA and a device.
 3. Work strictly one call at a time.
 
+The default SDK is 23 (Android 6.0). Start the slot with `UNIDBG_SDK=36` for Android 16 (64-bit targets only; 32-bit libraries are refused at startup). `UNIDBG_TIME_SLICE_MS` sets the thread time slice (default 1 ms; `0` disables preemption).
+
 ## Breakpoint loop
 
 1. `add_breakpoint_by_offset` (IDA offset) or `add_breakpoint_by_symbol`.

@@ -5,7 +5,7 @@ description: Operate the unidbg MCP systemd slots. Use when the user wants to st
 
 # Operating unidbg MCP slots
 
-A slot is `unidbg-mcp@N.service` (systemd user unit) plus `~/.config/unidbg/slot-N.conf` (`UNIDBG_PORT`, `UNIDBG_LIB`, optional `UNIDBG_BACKEND=unicorn2|dynarmic` and, from v1.12.0, `UNIDBG_APK`). **Restarting a slot discards all emulator state.** Unless the user asked for the restart, confirm it first.
+A slot is `unidbg-mcp@N.service` (systemd user unit) plus `~/.config/unidbg/slot-N.conf` (`UNIDBG_PORT`, `UNIDBG_LIB`, optional `UNIDBG_BACKEND=unicorn2|dynarmic`, `UNIDBG_APK` since v1.12.0, and `UNIDBG_SDK=23|36` / `UNIDBG_TIME_SLICE_MS` since v1.13.0). **Restarting a slot discards all emulator state.** Unless the user asked for the restart, confirm it first.
 
 ## Diagnose (read-only)
 
@@ -22,9 +22,9 @@ ss -tnH state close-wait 'sport = :9239' | wc -l     # leaked SSE clients
 | `check_connection` answers, every other tool hangs | A looping function: use `stop_execution`. Before v1.11.0 that does not work on Dynarmic; builds without the local fixes also hang at a breakpoint or after ~820 queued calls | If it does not stop, restart the slot |
 | Calls fail with "waits for a lock that nothing can release" | A call was stopped or crashed while it held a lock | `reset_emulator`, or restart the slot |
 | `CLOSE-WAIT` count keeps growing | A build without the local fixes: disconnected clients are never reaped | Update the slot |
-| Unit is `failed` with exit code 2 | Bad config: missing or invalid library, APK, port or backend. The journal names it | Fix the slot config, then start the unit |
+| Unit is `failed` with exit code 2 | Bad config: missing or invalid library, APK, port, backend, `UNIDBG_SDK` or `UNIDBG_TIME_SLICE_MS`. The journal names it | Fix the slot config, then start the unit |
 | `Address already in use` | A second instance on that port | Find it with `ss -ltnp`; do not kill a process you did not start |
-| ClassNotFound `McpServer` or `JavaAnswers` (overlay) | `mvn clean` removed the runner, or only `McpServer.java` was copied (v1.12.0 needs `JavaAnswers.java` too) | Copy both into `unidbg-android/src/test/java`, then `../mvnw test-compile -Dmaven.test.skip=false` in `unidbg-android` |
+| ClassNotFound `McpServer` or `JavaAnswers` (overlay) | `mvn clean` removed the runner, or only `McpServer.java` was copied (v1.12.0 and newer need `JavaAnswers.java` too) | Copy both into `unidbg-android/src/test/java`, then `../mvnw test-compile -Dmaven.test.skip=false` in `unidbg-android` |
 | Tools missing in the client | The MCP entry is disabled, or the client started first | Enable it and restart the client |
 
 `ss` should show the port on `127.0.0.1` only. `*:PORT` means the slot runs a build without the local fixes, which accepts anyone who can reach it: do not open that port in the firewall.

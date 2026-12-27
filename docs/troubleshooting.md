@@ -18,7 +18,9 @@ server's log. That is the terminal you started it in or, for a service,
 
 | Message | Meaning |
 |---|---|
-| "cannot start with this configuration" | The rest of the line says what is wrong: the library, the APK, the port or the backend |
+| "cannot start with this configuration" | The rest of the line says what is wrong: the library, the APK, the port, the backend, `UNIDBG_SDK` or `UNIDBG_TIME_SLICE_MS` |
+| "`UNIDBG_SDK=36` needs a 64-bit library" | SDK 36 (Android 16) system libraries exist only for 64-bit targets; use the default SDK 23 for a 32-bit library |
+| "`UNIDBG_SDK` must be 23 or 36" / "`UNIDBG_TIME_SLICE_MS` must be a non-negative whole number" | Fix the environment variable value; invalid values are refused at startup |
 | `the file is cut off` | The file is incomplete. Copy or extract it again |
 | `not an ARM library` | It was built for another processor, such as x86. Use the one from `arm64-v8a` or `armeabi-v7a` |
 | `not an ELF file` | The file is not a native library. For an APK, give it as `UNIDBG_APK` and the library's name as the library. See [Use your own library](getting-started.md#8-use-your-own-library) |

@@ -293,6 +293,10 @@ depend on more than the first argument. For that, write a unidbg harness in Java
 
 `allocate_memory` uses `malloc` when idle and `mmap` during a pause.
 `runtime: true` always uses `mmap`.
+With libc `malloc` (the default when idle), a 2 GiB allocation such as
+`size: 2147483647` succeeds and can be released with `free_memory`; the
+`runtime: true` path still goes through the 32-bit-sized `mmap` helper and fails near
+2 GiB.
 
 `save_memory` and `load_memory` only work in one directory: the one set with
 [`UNIDBG_TRACE_DIR`](configuration.md#settings), or else the temporary directory.

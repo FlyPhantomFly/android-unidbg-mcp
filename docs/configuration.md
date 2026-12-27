@@ -50,8 +50,9 @@ back to the one configured here. To work on several at once, run several servers
 different ports. The
 [service guide](unidbg-mcp-setup.md) shows how to manage several.
 
-If the library, APK, port number or backend is not valid, the server exits with
-code 2 and prints the reason.
+If the library, APK, port number, backend, SDK level or time slice is not valid, the
+server exits with code 2 and prints the reason. `UNIDBG_SDK=36` refuses 32-bit
+libraries because SDK 36 system libraries are 64-bit only.
 
 ## Connecting a client
 

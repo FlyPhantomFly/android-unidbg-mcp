@@ -109,6 +109,10 @@ There are 56, all described in [Tools](docs/tools.md):
   machine can use it.
 - The default backend, Unicorn2, supports every tool. Dynarmic is the alternative,
   and has all of them but `next_block`.
+- Threads take turns with a time slice (`UNIDBG_TIME_SLICE_MS`, default 1 ms), so a
+  spinning thread yields to other threads and timer signals; `0` disables preemption.
+- `UNIDBG_SDK=36` selects Android 16 system libraries for 64-bit targets; the default is
+  SDK 23.
 - One server works on one library at a time. The agent can switch to another, or you
   can run several servers on different ports.
 - Resetting or restarting undoes everything, including patches. Your `.so` file is
