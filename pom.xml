@@ -6,7 +6,7 @@
 
     <groupId>com.github.dragon</groupId>
     <artifactId>unidbg-mcp</artifactId>
-    <version>1.14.1</version>
+    <version>1.15.0</version>
     <packaging>jar</packaging>
 
     <name>unidbg-mcp</name>
@@ -15,7 +15,7 @@
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.release>11</maven.compiler.release>
-        <unidbg.version>4e31951656</unidbg.version>
+        <unidbg.version>7ce5a0a01b</unidbg.version>
     </properties>
 
     <!-- unidbg is distributed via JitPack builds of github.com/zhkl0228/unidbg -->
@@ -27,7 +27,7 @@
     </repositories>
 
     <dependencies>
-        <!-- unidbg Android emulator: pinned to upstream master commit 4e31951656
+        <!-- unidbg Android emulator: pinned to upstream master commit 7ce5a0a01b
              (JitPack publishes commit builds under com.github.USER.REPO) -->
         <dependency>
             <groupId>com.github.zhkl0228.unidbg</groupId>
@@ -58,6 +58,12 @@
             <groupId>com.alibaba</groupId>
             <artifactId>fastjson</artifactId>
             <version>2.0.66</version>
+        </dependency>
+        <!-- New in unidbg 1.0.0: used by its Frida/firmware classes -->
+        <dependency>
+            <groupId>org.tukaani</groupId>
+            <artifactId>xz</artifactId>
+            <version>1.12</version>
         </dependency>
         <dependency>
             <groupId>commons-io</groupId>

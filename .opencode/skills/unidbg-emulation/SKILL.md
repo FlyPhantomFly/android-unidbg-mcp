@@ -5,7 +5,7 @@ description: Drive the unidbg MCP server to run Android ARM and ARM64 native cod
 
 # Emulating with the unidbg MCP server
 
-Behaviour below is that of v1.14.1 (2026-12-27). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Before v1.11.0, Dynarmic had no tracing and only `step_out`, could not stop a loop, and a bad pointer ended the server. Before v1.14.0 there are no tools that read traces. Before v1.12.0 there are no Java answers and no `apk` for `load_library`. Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
+Behaviour below is that of v1.15.0 (2026-12-29). `check_connection` shows the server's version; if it does not, the build is v1.3.2 or older (or, if it says `unknown`, runs from an unidbg source tree). Before v1.11.0, Dynarmic had no tracing and only `step_out`, could not stop a loop, and a bad pointer ended the server. Before v1.14.0 there are no tools that read traces. Before v1.12.0 there are no Java answers and no `apk` for `load_library`. Signs of a much older build: `add_breakpoint` is refused on Dynarmic (before 1.3.0), or there is no `stop_execution` tool (before 1.2.0). If in doubt, ask for the slot to be updated.
 
 ## Start
 
@@ -66,10 +66,10 @@ JNI functions: `["env", "jclass:com/example/Foo", "js:text", "jb:48656c"]` pass 
 
 ## Java answers (v1.12.0 and newer)
 
-Native code that calls a Java method or reads a field unidbg does not implement fails the call (or `JNI_OnLoad`), naming the signature, e.g. `java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;`.
+unidbg answers many common Android and Java calls itself, including `System.getProperty` (so `libjnidispatch.so` now loads without a warning). Native code that calls a Java method or reads a field it does not implement fails the call (or `JNI_OnLoad`), naming the signature, e.g. `com/example/AppConfig->getChannel()Ljava/lang/String;`.
 
 1. `list_java_calls`: the signatures without an answer since this emulator started, with counts and the last first argument.
-2. Get the device's value for exactly that call: Frida (`Java.use("java.lang.System").getProperty("file.encoding")`), `adb shell getprop`, or the APK. Ask the user if you cannot.
+2. Get the device's value for exactly that call: Frida (`Java.use("com.example.AppConfig").getChannel()`), `adb shell getprop`, or the APK. Ask the user if you cannot.
 3. `set_java_answer` with `signature`, `value` and, when the method takes arguments, `first_arg` for the argument seen. Values: `void`, `true`/`false`, numbers (decimal or `0x`), text for a String, `null`, `jb:hex`, `new` / `new:some/Class` for an object, `new` for a constructor.
 4. `reset_emulator` if it was `JNI_OnLoad` that failed, then call again. Repeat with the next signature: each answer can lead the code somewhere new.
 

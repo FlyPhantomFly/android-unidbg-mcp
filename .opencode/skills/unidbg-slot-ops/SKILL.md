@@ -25,6 +25,7 @@ ss -tnH state close-wait 'sport = :9239' | wc -l     # leaked SSE clients
 | Unit is `failed` with exit code 2 | Bad config: missing or invalid library, APK, port, backend, `UNIDBG_SDK` or `UNIDBG_TIME_SLICE_MS`. The journal names it | Fix the slot config, then start the unit |
 | `Address already in use` | A second instance on that port | Find it with `ss -ltnp`; do not kill a process you did not start |
 | ClassNotFound `McpServer` or `JavaAnswers` (overlay) | `mvn clean` removed the runner, or only `McpServer.java` was copied (v1.12.0 and newer need `JavaAnswers.java` too) | Copy both into `unidbg-android/src/test/java`, then `../mvnw test-compile -Dmaven.test.skip=false` in `unidbg-android` |
+| ClassNotFound `addHostTool` / `TargetLoader` (overlay) | `unidbg-api` was not rebuilt after copying `com/github/unidbg/mcp` into it | `cd ~/github/unidbg && ./mvnw -pl unidbg-api install -DskipTests -Dgpg.skip=true`, then the `unidbg-android` test-compile above |
 | Tools missing in the client | The MCP entry is disabled, or the client started first | Enable it and restart the client |
 
 `ss` should show the port on `127.0.0.1` only. `*:PORT` means the slot runs a build without the local fixes, which accepts anyone who can reach it: do not open that port in the firewall.

@@ -5,7 +5,7 @@ piece of Android code running on your computer. You don't need it to get started
 but it helps when something pauses, times out or gives a result you didn't
 expect.
 
-It describes version 1.14.1. To install the server, see
+It describes version 1.15.0. To install the server, see
 [Getting started](getting-started.md). For a list of every tool, see
 [Tools](tools.md).
 
@@ -91,9 +91,10 @@ You can still call functions, but any that depend on that setup may misbehave.
 
 Native code reaches Java through JNI: it looks up a class and a method, and calls
 it. There is no real Java app here, so unidbg answers these calls itself. It has
-answers for common Android ones, such as the package manager, and with an APK it
-takes the package name, version and signatures from the APK. Any other call fails,
-and with it the native call that made it.
+answers for common Android and Java ones, such as the package manager and system
+properties (`System.getProperty`), and with an APK it takes the package name,
+version and signatures from the APK. Any other call fails, and with it the native
+call that made it.
 
 The agent can then give that one method a fixed value with `set_java_answer`, and
 `list_java_calls` shows which calls had none. A call without an answer still fails:
@@ -395,3 +396,7 @@ emulator in turns of a time slice (default 1 ms). A thread that spins without
 waiting is preempted, so another thread or a pending timer signal can run. With
 `UNIDBG_TIME_SLICE_MS=0` a thread runs only while a call is waiting for something.
 Between calls, nothing runs at all.
+
+**Guest files live in `~/.unidbg`.** unidbg keeps the emulated filesystem in
+`~/.unidbg/rootfs` (the `unidbg.home` Java system property changes the directory).
+Files that guest code writes can remain there between server runs.

@@ -724,7 +724,7 @@ def system_libraries(a):
                     seen[f"{files} on {sdk}, libc"] = "runs in place of" in (s.tool("load_library", 30, path=os.path.join(d, files, "libc.so")) or "")
                     text = s.tool("load_library", 30, path=os.path.join(d, files, "libssl.so")) or ""
                     crypto = re.search(r"libcrypto\.so 0x\w+ (0x\w+)", s.tool("list_modules") or "")
-                    seen[f"{files} on {sdk}, libssl"] = "libc.so" in text and f"now SDK {sdk}" in text and crypto is not None and crypto[1] == {"36": "0x188000", "23": "0x130000"}[files]
+                    seen[f"{files} on {sdk}, libssl"] = "libc.so" in text and f"now SDK {sdk}" in text and crypto is not None and crypto[1] == {"36": "0x185000", "23": "0x126000"}[files]
     return all(seen.values()), f"{seen}"
 
 
@@ -1559,6 +1559,49 @@ def snapshot(s):
     return all(seen.values()), f"{ {k: v for k, v in seen.items() if not v} } rounds: {wrong}, {saved!r}"
 
 
+def snapshot_maps(s):
+    """A restore keeps /proc/self/maps names and undoes stack protection changes (new MemoryMap/stackMaps fields)."""
+    c = dict(module_name="libc.so")
+    def call(f, *a):
+        return s.tool("call_symbol", 20, symbol_name=f, args=list(a), **c) or ""
+    buf = re.search(r"0x\w+", s.tool("allocate_memory", size=0x10000, runtime=True) or "")
+    if not buf:
+        return False, "no buffer"
+    buf = buf[0]
+    def maps():
+        fd = re.search(r"ret=0x(\w+)", call("open", "s:/proc/self/maps", "0"))
+        if not fd:
+            return None
+        r = call("read", hex(int(fd[1], 16)), buf, "0x10000")
+        n = re.search(r"ret=0x(\w+)", r)
+        call("close", hex(int(fd[1], 16)))
+        if not n:
+            return None
+        out = s.tool("read_memory", address=buf, size=int(n[1], 16)) or ""
+        data = bytearray()
+        for line in out.splitlines():
+            m = re.match(r"[0-9a-f]+: ", line)
+            if m:
+                try:
+                    data += bytes(int(x, 16) for x in line[m.end():m.end() + 47].split())
+                except ValueError:
+                    pass
+        return data.decode("utf-8", "replace")
+    before = maps() or ""
+    saved = s.tool("save_snapshot", 20) or ""
+    res = call("mprotect", "0xe4b00000", "0x1000", "0")
+    during = maps() or ""
+    back = s.tool("restore_snapshot", 20) or ""
+    after = maps() or ""
+    seen = {
+        "names": "/libjnidispatch.so" in before and "[stack]" in before,
+        "saved": saved.startswith("Saved"),
+        "split": "ret=0x0" in res and "e4b00000-e4b01000 ---p" in during,
+        "restored": back.startswith("Restored") and after == before,
+    }
+    return all(seen.values()), f"{ {k: v for k, v in seen.items() if not v} } ({len(before)} bytes)"
+
+
 def snapshot_speed(s):
     """It is meant for many inputs in a row."""
     s.tool("save_snapshot", 20)
@@ -1848,11 +1891,11 @@ GET_PROPERTY = "java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/Stri
 
 
 def java_answers(s):
-    """JNA's JNI_OnLoad asks System.getProperty("file.encoding"), which unidbg does not answer: listed, then answered by set_java_answer."""
+    """unidbg answers JNA's System.getProperty("file.encoding") itself now; an answer overrides it and is listed with its usage."""
     seen = {}
     calls = s.tool("list_java_calls")
-    seen["listed"] = GET_PROPERTY in calls and "last first argument: file.encoding" in calls and "No answers set" in calls
-    seen["warned"] = "set_java_answer can supply" in s.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "probe", "version": "1"}})["result"]["instructions"]
+    seen["clean start"] = "No Java call went unanswered" in calls and "No answers set" in calls
+    seen["warned"] = "set_java_answer gives the device's value" in s.rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "probe", "version": "1"}})["result"]["instructions"]
     refused = [s.tool("set_java_answer", signature=sig, value=v) for sig, v in [
         ("bad", "x"), ("java.lang.System->getProperty(Ljava/lang/String;)Ljava/lang/String;", "x"), ("a/B->c()I", "abc"), ("a/B->c()I", "0x100000000"),
         ("a/B->c()Z", "1"), ("a/B->c()V", "x"), ("a/B-><init>()V", "x"), ("a/B->c()[B", "jb:zz"), ("a/B->c()Lx/Y;", "text"), ("a/B->f:V", "void"), ("a/B->c()Q", "1")]]
@@ -1945,7 +1988,7 @@ def main():
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
              protocol, mcp_endpoint, threads, preemption, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, trace_analysis, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
              lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr,
-             reset, load_other, reset_busy, snapshot, reserved_snapshot, snapshot_speed, hooks, hooks_busy, hook_speed, memory_file, java_answers]
+             reset, load_other, reset_busy, snapshot, snapshot_maps, reserved_snapshot, snapshot_speed, hooks, hooks_busy, hook_speed, memory_file, java_answers]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 
@@ -1954,7 +1997,7 @@ def main():
     jobs += [("bad_config", bad_config, None), ("sdk36", sdk36, None), ("system_libraries", system_libraries, None), ("snapshot_memory", snapshot_memory, None), ("memory_file_dir", memory_file_dir, None), ("apk", apk, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
     jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, memory_trace, jni_natives, trace_file, trace_analysis, temporary_over_permanent, pointer_depth,
-                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, hooks, hooks_busy, memory_file, java_answers)]
+                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, snapshot_maps, hooks, hooks_busy, memory_file, java_answers)]
     jobs.append(("load_hangs", load_hangs, jna("arm64-v8a")))
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]
 

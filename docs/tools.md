@@ -224,18 +224,20 @@ a disassembler.
 ## Java answers
 
 Native code calls Java methods and reads Java fields through JNI. unidbg answers
-common Android ones itself. Any other fails the call, or `JNI_OnLoad`, and the
-message names the signature. JNA's `libjnidispatch.so`, for example:
+common Android and Java ones itself, including `System.getProperty` (so JNA's
+`libjnidispatch.so` now loads cleanly). Any other call fails the call, or
+`JNI_OnLoad`, and the message names the signature:
 
 ```
-load_library { path: "/path/to/libjnidispatch.so" }
-  loaded /path/to/libjnidispatch.so at 0x12000000 (size 0x30000)
-  WARNING: JNI_OnLoad failed (... java.lang.UnsupportedOperationException: java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;),
-  so functions it registers or prepares may not work. The Java method java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;
+load_library { path: "/path/to/libfoo.so" }
+  loaded /path/to/libfoo.so at 0x12000000 (size 0x30000)
+  WARNING: JNI_OnLoad failed (... java.lang.UnsupportedOperationException: com/example/AppConfig->getChannel()Ljava/lang/String;),
+  so functions it registers or prepares may not work. The Java method com/example/AppConfig->getChannel()Ljava/lang/String;
   has no answer: set_java_answer can supply the device's value. Then reset_emulator runs JNI_OnLoad again.
 ```
 
-A failed `call_function` ends with the same advice.
+The signature above is illustrative; yours comes from the error. A failed
+`call_function` ends with the same advice.
 
 | Tool | Parameters | What it does |
 |---|---|---|
@@ -264,12 +266,12 @@ Answers apply from the next call. They stay until removed, also after
 has run by the time you answer, so use `reset_emulator` to run it again:
 
 ```
-set_java_answer { signature: "java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;", value: "UTF-8", first_arg: "file.encoding" }
+set_java_answer { signature: "com/example/AppConfig->getChannel()Ljava/lang/String;", value: "stable" }
 reset_emulator {}
 list_java_calls {}
   No Java call went unanswered since this emulator started.
   1 answer(s):
-    java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String; when the first argument is file.encoding -> UTF-8  used 1 time
+    com/example/AppConfig->getChannel()Ljava/lang/String; -> stable  used 1 time
 ```
 
 Take each value from the device, with Frida or `adb`. A value that only looks

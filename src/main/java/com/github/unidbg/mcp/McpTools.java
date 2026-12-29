@@ -7,6 +7,7 @@ import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONException;
 import com.alibaba.fastjson.JSONObject;
 import com.github.unidbg.Emulator;
+import com.github.unidbg.EndedCall;
 import com.github.unidbg.Family;
 import com.github.unidbg.Module;
 import com.github.unidbg.Symbol;
@@ -80,6 +81,13 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class McpTools {
+
+    /** Java 8 has no OutputStream.nullOutputStream; the overlay build compiles this source with source 8. */
+    private static final OutputStream NULL_OUTPUT = new OutputStream() {
+        @Override
+        public void write(int b) {
+        }
+    };
 
     private static final Logger log = LoggerFactory.getLogger(McpTools.class);
 
@@ -598,7 +606,7 @@ public class McpTools {
         try {
             Field field = UniThreadDispatcher.class.getDeclaredField("taskList");
             field.setAccessible(true);
-            field.set(dispatcher, new ArrayList<Task>(dispatcher.getTaskList()) {
+            field.set(dispatcher, new ArrayList<Task>(rawTaskList()) {
                 @Override
                 public Iterator<Task> iterator() {
                     if (calling && isDeadlock(this)) {
@@ -621,13 +629,40 @@ public class McpTools {
         }
     }
 
+    /** The live task list; getTaskList() returns a copy since unidbg 1.0.0. */
+    @SuppressWarnings("unchecked")
+    private List<Task> rawTaskList() {
+        try {
+            Field field = UniThreadDispatcher.class.getDeclaredField("taskList");
+            field.setAccessible(true);
+            return (List<Task>) field.get(emulator.getThreadDispatcher());
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** A futex wait without a time limit, such as malloc's lock. */
+    private static boolean waitsIndefinitelyForLock(Waiter waiter) {
+        String name = waiter.getClass().getSimpleName();
+        if (!"FutexWaiter".equals(name) && !"FutexLockWaiter".equals(name)) { // of unidbg-android
+            return false;
+        }
+        try {
+            Field endNanos = waiter.getClass().getDeclaredField("endNanos");
+            endNanos.setAccessible(true);
+            return endNanos.get(waiter) == null;
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     /** Whether the main thread is among the tasks and all of them wait, without a time limit, for one of the others. */
     private boolean isDeadlock(List<Task> tasks) {
         boolean main = false;
         for (int i = 0; i < tasks.size(); i++) { // not an iterator: that would come back here
             Task task = tasks.get(i);
             Waiter waiter = task.getWaiter();
-            if (waiter == null || !"FutexIndefinitelyWaiter".equals(waiter.getClass().getSimpleName()) || // of unidbg-android
+            if (waiter == null || !waitsIndefinitelyForLock(waiter) ||
                     task.isFinish() || !task.getSignalTaskList().isEmpty() || waiter.canDispatch()) {
                 return false;
             }
@@ -638,7 +673,7 @@ public class McpTools {
 
     /** A call that ended with an exception leaves its task behind, which a later call would then resume. */
     private void dropMainTasks() {
-        emulator.getThreadDispatcher().getTaskList().removeIf(task -> {
+        rawTaskList().removeIf(task -> {
             if (task.isMainThread()) {
                 task.destroy(emulator);
                 return true;
@@ -1245,7 +1280,7 @@ public class McpTools {
             if (module == null) {
                 return errorResult("Module not found: " + moduleName);
             }
-            ranges.add(new long[]{module.base, module.base + module.size});
+            ranges.add(new long[]{module.getBaseHeader(), module.base + module.size});
         } else if (startStr != null && endStr != null) {
             long start = parseAddress(startStr), end = parseAddress(endStr);
             if (end - start <= 0 || end - start > 0x100000000L) { // LOCAL UB-08: a wider range keeps the server busy for hours
@@ -1926,7 +1961,7 @@ public class McpTools {
                 }
                 return false;
             });
-            activeTraceRead.setRedirect(new PrintStream(OutputStream.nullOutputStream())); // the events are enough; do not fill the log
+            activeTraceRead.setRedirect(new PrintStream(NULL_OUTPUT)); // the events are enough; do not fill the log
             StringBuilder msg = new StringBuilder("Trace read started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
             if (breakOn != -1) {
                 msg.append(", will break on address 0x").append(Long.toHexString(breakOn));
@@ -1966,7 +2001,7 @@ public class McpTools {
                 }
                 return false;
             });
-            activeTraceWrite.setRedirect(new PrintStream(OutputStream.nullOutputStream())); // the events are enough; do not fill the log
+            activeTraceWrite.setRedirect(new PrintStream(NULL_OUTPUT)); // the events are enough; do not fill the log
             StringBuilder msg = new StringBuilder("Trace write started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
             if (breakOn != -1) {
                 msg.append(", will break on address 0x").append(Long.toHexString(breakOn));
@@ -2249,7 +2284,7 @@ public class McpTools {
                     }
                 }
             });
-            activeTraceCode.setRedirect(new PrintStream(OutputStream.nullOutputStream())); // the events are enough; do not fill the log
+            activeTraceCode.setRedirect(new PrintStream(NULL_OUTPUT)); // the events are enough; do not fill the log
             StringBuilder msg = new StringBuilder("Trace code started: 0x" + Long.toHexString(begin) + " - 0x" + Long.toHexString(end));
             if (breakOn != -1) {
                 msg.append(", will break on PC 0x").append(Long.toHexString(breakOn));
@@ -2638,10 +2673,14 @@ public class McpTools {
             if (server.isStopRequested()) {
                 return stoppedResult();
             }
-            if (result instanceof Integer) { // LOCAL UB-16: registers are read as Long; the int -1 means that emulation failed
-                RuntimeException failure = server.takeEmulateFailure();
+            if (result instanceof EndedCall) { // registers are read as Long; an exception or guest exit is an EndedCall
+                EndedCall ended = (EndedCall) result;
+                RuntimeException failure = ended.getCause();
+                if (failure == null) {
+                    return errorResult("Call ENDED: the emulated code called exit with status " + ended.intValue() + ".");
+                }
                 return errorResult("Call FAILED: the emulated code raised an exception at 0x" + Long.toHexString(readPc()) +
-                        ", for example a bad memory access or an unimplemented JNI function. " + (failure == null ? "" : exMsg(failure) + ". ") +
+                        ", for example a bad memory access or an unimplemented JNI function. " + exMsg(failure) + ". " +
                         "The server log has the details.\n" + hintFor(failure));
             }
             hooks.callEnded(true);
@@ -2712,18 +2751,6 @@ public class McpTools {
         clearPendingStops();
         removeStepBreakPoints();
         dropMainTasks();
-        if (isDynarmic() && server.isStopRequested()) {
-            server.withoutStops(this::dropPendingHalt);
-        }
-    }
-
-    /**
-     * LOCAL UB-21: Dynarmic keeps a stop that arrives just after emulation ended, and the next call would then end at once. Use
-     * it up on a run of the return address, which holds nothing but the svc that ends a call.
-     */
-    private void dropPendingHalt() {
-        long address = emulator.getReturnAddress();
-        emulator.getBackend().emu_start(address, address, 0, 0);
     }
 
     /**

@@ -127,9 +127,10 @@ These apply to both backends unless noted.
 
 **Java**
 
-- Java methods that unidbg does not implement make the call fail. If `JNI_OnLoad`
-  needs one, the server prints a warning and starts anyway. `set_java_answer`
-  gives such a method a fixed value; see [Java answers](tools.md#java-answers).
+- unidbg answers common Android and Java calls itself; methods it does not
+  implement make the call fail. If `JNI_OnLoad` needs one, the server prints a
+  warning and starts anyway. `set_java_answer` gives such a method a fixed value;
+  see [Java answers](tools.md#java-answers).
 - Answers are fixed values. They cannot run code or keep state between calls.
 
 **Threads**
@@ -169,6 +170,9 @@ The project is tested on Linux x86_64 only, with Java 11, 17, 21 and 25.
   `load_library` can load a library from anywhere.
 - Trace files and saved memory can contain keys and other secrets from the emulated memory. Only
   your user can read them, but nothing deletes them for you.
+- Guest code can write files under unidbg's guest filesystem, by default
+  `~/.unidbg/rootfs` (the `unidbg.home` Java system property changes it). Files
+  can remain there between server runs.
 
 ## Building from source
 
@@ -191,23 +195,26 @@ This is only for people who change unidbg itself. You can run the server from an
 unidbg source tree, without the jar. These commands assume that unidbg is in
 `~/github/unidbg` and this repo in `~/github/android-unidbg-mcp`.
 
-The server is written for unidbg commit `4e31951656`, so base your changes on that
+The server is written for unidbg commit `7ce5a0a01b`, so base your changes on that
 one. With older or newer versions, it may not compile.
 
 Build unidbg once:
 
 ```bash
 cd ~/github/unidbg
-git checkout 4e31951656   # or your own branch, based on it
+git checkout 7ce5a0a01b   # or your own branch, based on it
 ./mvnw install -DskipTests -Dgpg.skip=true
 ```
 
-Copy the server into it, and compile:
+Copy the server into it, rebuild unidbg's API module, and compile the runner:
 
 ```bash
 cd ~/github/android-unidbg-mcp
 cp -r src/main/java/com/github/unidbg/mcp ~/github/unidbg/unidbg-api/src/main/java/com/github/unidbg/
 cp src/main/java/McpServer.java src/main/java/JavaAnswers.java ~/github/unidbg/unidbg-android/src/test/java/
+
+cd ~/github/unidbg
+./mvnw -pl unidbg-api install -DskipTests -Dgpg.skip=true
 
 cd ~/github/unidbg/unidbg-android
 ../mvnw test-compile -Dmaven.test.skip=false

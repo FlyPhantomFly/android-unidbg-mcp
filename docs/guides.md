@@ -57,39 +57,55 @@ to do then.
 
 ## Answer a Java method
 
+unidbg answers many common Android and Java calls itself. For example,
 `libjnidispatch.so` asks Java for `System.getProperty("file.encoding")` in its
-`JNI_OnLoad`. unidbg has no answer, so loading prints a warning, and
-`list_java_calls` shows the method:
+`JNI_OnLoad`; unidbg returns `UTF-8`, so that library loads without a warning.
+
+When a library calls a Java method or reads a field that unidbg has no answer
+for, the call fails (or `JNI_OnLoad` prints a warning) and names the signature.
+For example, suppose a library asks for an app method:
+
+```
+Call FAILED: the emulated code raised an exception at 0x...,
+for example a bad memory access or an unimplemented JNI function.
+java.lang.UnsupportedOperationException: com/example/AppConfig->getChannel()Ljava/lang/String;
+...
+The Java method com/example/AppConfig->getChannel()Ljava/lang/String; has no answer: set_java_answer can supply the device's value.
+```
+
+The signature is illustrative; yours comes from the error. `list_java_calls`
+shows every signature that had no answer since this emulator started:
 
 ```
 list_java_calls {}
   1 Java method(s) or field(s) without an answer since this emulator started (each failed the call):
-    java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;  x1  last first argument: file.encoding
+    com/example/AppConfig->getChannel()Ljava/lang/String;  x1
   [...]
 ```
 
-Find out what the phone returns, for example with Frida:
+Find out what the device returns for that call, for example with Frida (with an
+app method, match its class and method):
 
 ```js
-Java.perform(() => console.log(Java.use("java.lang.System").getProperty("file.encoding")));
+Java.perform(() => console.log(Java.use("com.example.AppConfig").getChannel()));
 ```
 
-Give that value, for this first argument only, and run `JNI_OnLoad` again with
-`reset_emulator`:
+Give that value, for this first argument only if the method takes one, and run
+`JNI_OnLoad` again with `reset_emulator`:
 
 ```
-set_java_answer { signature: "java/lang/System->getProperty(Ljava/lang/String;)Ljava/lang/String;",
-                  value: "UTF-8", first_arg: "file.encoding" }
-  Answer set: [...] when the first argument is file.encoding -> UTF-8
+set_java_answer { signature: "com/example/AppConfig->getChannel()Ljava/lang/String;", value: "stable" }
+  Answer set: com/example/AppConfig->getChannel()Ljava/lang/String; -> stable
 
 reset_emulator {}
-  loaded [...]/libjnidispatch.so at 0x12000000 (size 0x30000)
+  loaded [...]/libfoo.so at 0x12000000 (size 0x30000)
 ```
 
-There is no warning now. Repeat for the next method that `list_java_calls` shows,
-one at a time: each answer may lead the code somewhere new. Answer only what is
-asked, with the device's value. A guessed value changes the result without any
-sign that it did.
+The warning is gone for that call. If the missing call happened during a normal
+call instead of `JNI_OnLoad`, call again without resetting. Repeat for the next
+method that `list_java_calls` shows, one at a time: each answer may lead the code
+somewhere new. Answer only what is asked, with the device's value. A guessed
+value changes the result without any sign that it did.
 
 For a library of an app, load it with its APK first (see
 [Switch to another library](#switch-to-another-library)). unidbg then answers

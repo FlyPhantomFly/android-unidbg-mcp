@@ -468,13 +468,6 @@ public class McpServer {
         return false;
     }
 
-    /** Runs body, on the debugger thread, while stopCall cannot stop emulation. */
-    void withoutStops(Runnable body) {
-        synchronized (outermostOperation) {
-            body.run();
-        }
-    }
-
     boolean isStopRequested() {
         Operation call = outermostOperation;
         return call != null && call.stopRequested;

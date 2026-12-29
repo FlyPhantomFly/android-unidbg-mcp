@@ -33,6 +33,7 @@ import com.github.unidbg.linux.android.dvm.array.ByteArray;
 import com.github.unidbg.pointer.UnidbgPointer;
 import com.github.unidbg.spi.LibraryFile;
 import org.apache.commons.codec.DecoderException;
+import org.apache.commons.io.IOUtils;
 import org.apache.commons.codec.binary.Hex;
 import java.io.IOException;
 import java.io.InputStream;
@@ -106,7 +107,6 @@ public class McpServer {
         }
         AndroidEmulator emulator = builder.addBackendFactory(backend).build();
         emulator.getMemory().setLibraryResolver(new AndroidResolver(sdk));
-        emulator.getSyscallHandler().setEnableThreadDispatcher(true); // otherwise pthread_create succeeds but the thread never runs
         emulator.getThreadDispatcher().setTimeSlice(parseTimeSliceMillis(System.getenv("UNIDBG_TIME_SLICE_MS")), TimeUnit.MILLISECONDS);
         return emulator;
     }
@@ -358,7 +358,7 @@ public class McpServer {
                     }
                     byte[] bytes;
                     try (InputStream in = zip.getInputStream(entry)) {
-                        bytes = in.readAllBytes();
+                        bytes = IOUtils.toByteArray(in);
                     }
                     boolean is64Bit = is64Bit(ByteBuffer.wrap(bytes), file + "!lib/" + abi + "/" + soName);
                     if (is64Bit != abi.equals(ABIS[0])) {
@@ -436,7 +436,15 @@ public class McpServer {
             String problem = "";
             try {
                 LibraryFile target = spec.file != null ? new ElfLibraryFile(spec.file, emulator.is64Bit()) : vm.findLibrary("lib" + spec.name + ".so");
-                module = emulator.getMemory().load(new WithSystemLibraries(target, new AndroidResolver(sdk), unused), false);
+                module = emulator.getMemory().load(target, false); // libc, libm and libdl come from the resolver (upstream #807)
+                if (spec.file != null) { // report system libraries beside the library that were not used
+                    File directory = spec.file.getAbsoluteFile().getParentFile();
+                    for (String name : new String[]{"libc.so", "libm.so", "libdl.so"}) {
+                        if (!name.equals(spec.file.getName()) && new File(directory, name).isFile()) {
+                            unused.add(name);
+                        }
+                    }
+                }
                 try {
                     vm.callJNI_OnLoad(emulator, module);
                 } catch (RuntimeException e) { // usually a Java method that AbstractJni does not implement
@@ -578,7 +586,7 @@ public class McpServer {
         describeArguments(server);
         server.addHostTool("list_jni_natives", "List the native methods the library bound with RegisterNatives: address, offset, Java class, method and signature. " +
                         "Call one with call_function: [\"env\", \"jclass:the/Class\", ...].",
-                Map.of("filter", "Optional. Part of the class, method or signature, ignoring case"),
+                Collections.singletonMap("filter", "Optional. Part of the class, method or signature, ignoring case"),
                 toolArgs -> listJniNatives(current.emulator, current.vm, toolArgs.getString("filter")));
         server.addHostTool("set_java_answer", "Give the value that a Java method or field returns when the native code calls it through JNI and unidbg has none, " +
                         "which fails the call with the signature: the error and list_java_calls show it. Take the value from the device (Frida, adb), not a guess. " +
@@ -595,7 +603,7 @@ public class McpServer {
                 toolArgs -> javaAnswerTool(toolArgs, false));
         server.addHostTool("list_java_calls", "List the Java methods and fields that the native code called through JNI and that had no answer since this emulator started " +
                         "(each failed its call), with how often and the last first argument; and the answers set with set_java_answer, with how often each was used.",
-                Map.of(), toolArgs -> answers.list());
+                Collections.emptyMap(), toolArgs -> answers.list());
         server.setFailureHint(answers::hint);
         server.setTargetLoader((path, apk, created) -> replace(server, path, apk, created));
         current.reportTo(server);

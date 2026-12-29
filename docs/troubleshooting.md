@@ -55,6 +55,7 @@ name other than `localhost` or `127.0.0.1`.
 | Message | Meaning |
 |---|---|
 | "Call FAILED: the emulated code raised an exception" | The code used a bad address, or needed a Java method that unidbg lacks. The message says which. Check your arguments first |
+| "Call ENDED: the emulated code called exit with status N" | The code called `exit` or `exit_group`; the emulator stays usable for the next call |
 | "has no answer: set_java_answer can supply the device's value" | The code called a Java method that unidbg cannot answer. See [Answer a Java method](guides.md#answer-a-java-method) |
 | "waits for a lock that nothing can release" | An earlier call was stopped or crashed while holding a lock. Use `reset_emulator`, or `restore_snapshot` if you saved one before that call. Until then, `allocate_memory` works with `runtime: true`. If the first call already fails and the library's directory has a `libc.so`, update to 1.14.1 or newer |
 | "NOTE: libc.so ... beside the library not used" | Not an error. `libc.so`, `libm.so` and `libdl.so` always come from the chosen Android version, because copies from another version do not work there. For a library from a newer phone, try `UNIDBG_SDK=36` |

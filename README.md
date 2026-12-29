@@ -134,11 +134,13 @@ The full list is under [Limitations](docs/configuration.md#limitations).
 | `.opencode/skills/` | Agent skills for using, deploying, reviewing and changing the server; `.claude/skills/` links to them |
 
 The MCP server started as a copy of the one in unidbg, at commit `30911d7e`.
-This project now builds against unidbg `4e31951656`. A number of bugs have been
+This project now builds against unidbg `7ce5a0a01b`. A number of bugs have been
 fixed since. The fixes are marked `LOCAL UB-nn` in the code. Some are also in
 unidbg by now, such as [local connections only](https://github.com/zhkl0228/unidbg/pull/803),
 [assembling at the right address](https://github.com/zhkl0228/unidbg/pull/804) and
-[running code patched after it ran](https://github.com/zhkl0228/unidbg/pull/806).
+[running code patched after it ran](https://github.com/zhkl0228/unidbg/pull/806),
+[system libraries from the chosen Android version](https://github.com/zhkl0228/unidbg/pull/807)
+and [Dynarmic pending stops](https://github.com/zhkl0228/unidbg/commit/22b3a975).
 
 `pom.xml` lists unidbg's dependencies one by one because the POMs that JitPack
 generates for it are invalid, and Maven would silently skip them.

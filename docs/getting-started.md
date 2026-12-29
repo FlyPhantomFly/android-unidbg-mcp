@@ -24,8 +24,8 @@ You don't need a phone, an Android emulator or the Android SDK.
 
 ```bash
 mkdir unidbg-demo && cd unidbg-demo
-curl -fLO https://github.com/FlyPhantomFly/android-unidbg-mcp/releases/download/v1.14.1/unidbg-mcp-1.14.1.jar
-curl -fLO https://raw.githubusercontent.com/zhkl0228/unidbg/4e31951656/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so
+curl -fLO https://github.com/FlyPhantomFly/android-unidbg-mcp/releases/download/v1.15.0/unidbg-mcp-1.15.0.jar
+curl -fLO https://raw.githubusercontent.com/zhkl0228/unidbg/7ce5a0a01b/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so
 ```
 
 There may be a newer version on the
@@ -39,22 +39,22 @@ as a test file.
 ## 3. Start it
 
 ```bash
-java -jar unidbg-mcp-1.14.1.jar libjnidispatch.so
+java -jar unidbg-mcp-1.15.0.jar "$PWD/libjnidispatch.so"
 ```
 
-You will see a long error trace and a warning, followed by the lines that
-matter:
+The library loads cleanly. You will see the lines that matter:
 
 ```
-[McpServer] WARNING: JNI_OnLoad failed (Illegal JNI version: 0xffffffff), [...]
-[McpServer] loaded libjnidispatch.so at 0x12000000 (size 0x30000)
+[McpServer] loaded /home/you/unidbg-demo/libjnidispatch.so at 0x12000000 (size 0x26000)
 [McpServer] listening on http://localhost:9239/mcp
+[McpServer] press Ctrl+C to stop
 ```
 
-The warning is expected with this library. It asks for a Java method that unidbg
-does not provide, and everything on this page works without it. The full warning
-names the method; [Answer a Java method](guides.md#answer-a-java-method) shows how
-to give it a value.
+`JNI_OnLoad` asks Java for `System.getProperty("file.encoding")`, which unidbg
+answers itself. If another library asks for a Java method unidbg does not
+provide, the server prints a `WARNING: JNI_OnLoad failed` naming the signature
+and starts anyway; [Answer a Java method](guides.md#answer-a-java-method) shows
+how to give it a value.
 
 Leave the server running and open a second terminal for the next steps.
 `Ctrl+C` stops it.
@@ -71,7 +71,7 @@ curl -s http://127.0.0.1:9239/mcp -H 'Content-Type: application/json' \
 The reply should contain this text:
 
 ```
-Android64 ARM64 | Unicorn2Backend (FULL) | unidbg-mcp 1.14.1
+Android64 ARM64 | Unicorn2Backend (FULL) | unidbg-mcp 1.15.0
 ```
 
 If there is no reply, see [Troubleshooting](troubleshooting.md).
@@ -173,7 +173,7 @@ The easiest way is to give the server the whole APK and the name of the library.
 Stop the server with `Ctrl+C` and start it like this:
 
 ```bash
-UNIDBG_APK=$PWD/app.apk java -jar unidbg-mcp-1.14.1.jar libfoo.so
+UNIDBG_APK=$PWD/app.apk java -jar unidbg-mcp-1.15.0.jar libfoo.so
 ```
 
 The server takes the 64-bit library from `lib/arm64-v8a` if the APK has one, else
@@ -186,7 +186,7 @@ You can also extract a file from `arm64-v8a` (64-bit) or `armeabi-v7a` (32-bit)
 and give its path instead. The `x86` versions don't work here:
 
 ```bash
-java -jar unidbg-mcp-1.14.1.jar app/lib/arm64-v8a/libfoo.so
+java -jar unidbg-mcp-1.15.0.jar "$PWD/app/lib/arm64-v8a/libfoo.so"
 ```
 
 Or leave the server running and ask the agent to load the library, giving the full
