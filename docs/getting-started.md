@@ -121,7 +121,7 @@ expects two extra arguments, which Java would normally supply:
 call_symbol { module_name: "libjnidispatch.so",
               symbol_name: "Java_com_sun_jna_Native_getNativeVersion",
               args: ["env", "jclass:com/sun/jna/Native"] }
-  ret=0x268f106e jobject class java/lang/String: 4.0.1
+  ret=0x1000a5 jobject class java/lang/String: 4.0.1
 ```
 
 It returned a Java string, "4.0.1". The number before it will differ for you.
@@ -141,9 +141,9 @@ call_symbol { module_name: "libc.so", symbol_name: "atoi", args: ["s:42"] }
   PAUSED at 0x12095ccc before returning. [...]
 
 get_register { name: "X0" }
-  X0 = 0xe4fff700
+  X0 = 0xe4fff6d0
 
-read_string { address: "0xe4fff700" }
+read_string { address: "0xe4fff6d0" }
   "42" (2B)
 
 continue_execution

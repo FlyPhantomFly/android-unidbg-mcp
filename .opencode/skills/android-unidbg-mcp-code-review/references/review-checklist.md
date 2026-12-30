@@ -45,12 +45,12 @@ Work top to bottom; skip a section only by recording why. Each check names the f
 ## Docs
 
 - [ ] Tool count (59) and parameter tables match the implementation.
-- [ ] Falsifiable claims checked: pin sha, `libb794.so` base `0x12000000`/size `0x17c000`, backend matrix, Java version, install/smoke commands, `~/.m2` and JitPack behavior.
+- [ ] Falsifiable claims checked: pin sha, `libb794.so` base `0x12000000`/size `0x179000`, backend matrix, Java version, install/smoke commands, `~/.m2` and JitPack behavior.
 - [ ] Deployment docs match the deployed unit and slot configs (paths, ports, WorkingDirectory, Java override).
 
 ## Deployment
 
-- [ ] `~/github/unidbg` is on `deployment`, clean, and exactly one commit above `master`; `master` has no local commits (pristine upstream mirror). Catches a stray commit on master that breaks future fast-forwards.
+- [ ] `master` in `~/github/unidbg` has no local commits (pristine upstream mirror). Catches a stray commit on master that breaks future fast-forwards. For an overlay slot, also check which commit and which copies of this repo's sources the checkout holds.
 - [ ] The deployed unit's `WorkingDirectory` points at the intended checkout; the Java drop-in exists; `Restart=always` and `StartLimitIntervalSec=0` are placed correctly (`[Unit]` vs `[Service]`).
 - [ ] Slot configs: unique ports, library paths exist, restart-resets-state documented.
 - [ ] Overlay staleness: the `0.9.10-SNAPSHOT` module jars in `~/.m2` are newer than the checkout's last source change. If not, the service runs old unidbg-api while telling you the checkout is current — run `./mvnw install -DskipTests` from the checkout root and restart.

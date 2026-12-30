@@ -12,7 +12,7 @@ A review judges whether a change is correct, safe, tested, and consistent with t
 - **Two layers, two owners.** The MCP protocol layer `com.github.unidbg.mcp` (`McpServer`, `McpTools`, `McpSession`, `DebuggerLoop`) is vendored from upstream unidbg, where it is upstream-owned code. Since 2026-12-21 it **deliberately differs** from upstream: every local change is a bug fix marked `LOCAL UB-nn` and recorded for upstream PRs in `docs/UPSTREAM-BUGS.md`, which is local-only and gitignored. `TraceFile`, the classes that read its files (`TraceLog`, `TraceLine`, `TraceCode`, `TraceSummary`, `TraceCompare`, `TraceOrigin`, `TraceConstants`), `CallHooks`, `Snapshot` and `MemoryFile` are this repo's own additions, and `LOCAL EXTENSION` marks additions inside upstream's classes. The shade filter in `pom.xml` strips the artifact's copies. This repo's own code is the runner `src/main/java/McpServer.java` (CLI/env config, APK and library loading, emulator boot, queued tool-call poll loop) and `src/main/java/JavaAnswers.java` (a `Jni` proxy for `set_java_answer`), the unit tests in `src/test/java`, plus the build, systemd deployment and docs.
 - **Pin.** unidbg arrives from JitPack at commit `${unidbg.version}` (groupId `com.github.zhkl0228.unidbg`). JitPack's generated POMs are invalid, so every transitive dependency is pinned explicitly in `pom.xml`; those versions must match what unidbg declares at the pinned commit, not at some older tag.
 - **59 tools**, implemented in `src/main/java/com/github/unidbg/mcp/McpTools.java` (`list_jni_natives`, `set_java_answer`, `remove_java_answer` and `list_java_calls` in the runner, as host tools), documented in `docs/tools.md`.
-- **Deployment.** systemd user template `unidbg-mcp@N.service`, slot configs under `~/.config/unidbg/slot-N.conf`. Slot 1 (port 9239) runs the standalone fat jar (`target/unidbg-mcp.jar`, Main-Class `McpServer`) since 2026-12-21; rebuilding replaces the jar under it, so review builds belong in a separate copy of the tree. Overlay mode from the `~/github/unidbg` checkout (local `deployment` branch) is the alternative. `master` in that checkout must stay a pristine upstream mirror so pulls fast-forward.
+- **Deployment.** systemd user template `unidbg-mcp@N.service`, slot configs under `~/.config/unidbg/slot-N.conf`. Slot 1 (port 9239) runs the standalone fat jar (`target/unidbg-mcp.jar`, Main-Class `McpServer`) since 2026-12-21; rebuilding replaces the jar under it, so review builds belong in a separate copy of the tree. Overlay mode from the `~/github/unidbg` checkout is the alternative. `master` in that checkout must stay a pristine upstream mirror so pulls fast-forward.
 - Java 11+ required; the deployed service pins Java 21 (`/usr/lib/jvm/java-21-openjdk-amd64`). Maven wrapper 3.9.9 — no system Maven needed.
 - **Skills.** Real files live in `.opencode/skills/`; `.claude/skills/` holds relative symlinks to them. Edit only the former, and add a symlink for each new skill.
 - Local-only and gitignored: `docs/UPSTREAM-BUGS.md`, `reports/`, `target/`, `dependency-reduced-pom.xml`, `mcp_consideration.md`, `mcp-playbook.md`.
@@ -68,14 +68,17 @@ UNIDBG_PORT=9299 UNIDBG_LIB=/home/dragon/targets/libb794.so \
   timeout 40 java -jar target/unidbg-mcp.jar
 ```
 
-Expect `[McpServer] loaded ... at 0x12000000 (size 0x17c000)` and `listening on http://localhost:9299/mcp`, then a clean shutdown. Use a port no deployed slot uses (9239/9240 are live). If `libb794.so` is missing, use another target library and record that the base/size differ from the documented example. A green compile without the smoke test does not prove the runner boots — never report it as passed.
+Expect `[McpServer] loaded ... at 0x12000000 (size 0x179000)` and `listening on http://localhost:9299/mcp`, then a clean shutdown. Use a port no deployed slot uses (9239/9240 are live). If `libb794.so` is missing, use another target library and record that the base/size differ from the documented example. A green compile without the smoke test does not prove the runner boots — never report it as passed.
 
 The unit tests (`src/test/java`) cover the runner's checks without an emulator; a failure there is a finding. The smoke test only proves the server boots. Then run the behavioural probe (two to three minutes per backend, private ports, no slot touched):
 
 ```bash
-python3 .opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py target/unidbg-mcp.jar /home/dragon/targets/libb794.so \
+python3 .opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py target/unidbg-mcp.jar \
+    <unidbg checkout at the pin>/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so \
     --apk-sample <unidbg checkout at the pin>/unidbg-android/src/test/resources/apk/with_resources.apk
 ```
+
+The target must be `libjnidispatch.so`: `snapshot_maps` and `java_answers` rely on it and report `DEFECT` with any other library.
 
 The `apk` case builds APKs from that sample's manifest and the `--jna` libraries; without the sample it reports `SKIP` in its detail.
 

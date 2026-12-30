@@ -1,5 +1,7 @@
 # android-unidbg-mcp
 
+<img src="docs/banner.svg" width="100%" alt="android-unidbg-mcp: a breakpoint session on an emulated Android library, beside a winged android phantom with purple eyes">
+
 An [MCP](https://modelcontextprotocol.io) server that lets an AI agent debug
 Android native libraries in [unidbg](https://github.com/zhkl0228/unidbg). Point
 it at a `.so` and the agent can call its functions, set breakpoints, step,
@@ -72,9 +74,9 @@ call_symbol { module_name: "libc.so", symbol_name: "atoi", args: ["s:42"] }
   PAUSED at 0x12095ccc before returning. [...]
 
 get_register { name: "X0" }
-  X0 = 0xe4fff700
+  X0 = 0xe4fff6d0
 
-read_string { address: "0xe4fff700" }
+read_string { address: "0xe4fff6d0" }
   "42" (2B)
 
 continue_execution
@@ -145,20 +147,21 @@ and [Dynarmic pending stops](https://github.com/zhkl0228/unidbg/commit/22b3a975)
 `pom.xml` lists unidbg's dependencies one by one because the POMs that JitPack
 generates for it are invalid, and Maven would silently skip them.
 
-After a change, run the unit tests (`./mvnw test`) and the test script against a
-64-bit library, once per backend. The script starts its own servers and takes
-several minutes:
+After a change, run the unit tests (`./mvnw test`) and the test script against
+`arm64-v8a/libjnidispatch.so` from an unidbg checkout, once per backend. The
+script starts its own servers and takes several minutes:
 
 ```bash
 P=.opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py
-python3 $P target/unidbg-mcp.jar /path/to/libfoo.so
-python3 $P target/unidbg-mcp.jar /path/to/libfoo.so --backend dynarmic
+L=/path/to/unidbg/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so
+python3 $P target/unidbg-mcp.jar $L
+python3 $P target/unidbg-mcp.jar $L --backend dynarmic
 ```
 
 It expects Java 21 in `/usr/lib/jvm/java-21-openjdk-amd64`; use `--java` for
-another path. The 32-bit and JNI tests need sample libraries from an unidbg
-checkout and are skipped without one (`--jna`). `arm64-v8a/libjnidispatch.so`
-from the same place also works as the 64-bit library. The APK test needs
+another path. With another target library, `snapshot_maps` and `java_answers`
+fail, as they rely on that one. The 32-bit and JNI tests need sample libraries
+from the same checkout and are skipped without one (`--jna`). The APK test needs
 `apk/with_resources.apk` from the same checkout (`--apk-sample`).
 
 ## Community

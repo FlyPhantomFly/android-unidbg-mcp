@@ -41,7 +41,7 @@ Unit tests for code that needs no emulator go in `src/test/java` (JUnit 5: 6 nee
 
 ```bash
 P=.opencode/skills/android-unidbg-mcp-code-review/scripts/mcp_probe.py
-L=~/github/unidbg/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so   # or any 64-bit target
+L=~/github/unidbg/unidbg-android/src/test/resources/example_binaries/arm64-v8a/libjnidispatch.so   # snapshot_maps and java_answers need this one
 python3 $P target/unidbg-mcp.jar $L --jobs 5
 python3 $P target/unidbg-mcp.jar $L --jobs 4 --backend dynarmic
 ```
@@ -65,4 +65,4 @@ Reflection into unidbg internals breaks at run time, not at compile time: run th
 
 ## Send a fix upstream (only when the user asks)
 
-Take one entry from `docs/UPSTREAM-BUGS.md`, search upstream for duplicates, and branch from upstream `master`, never from `deployment`. Leave out `LOCAL UB` comments and everything that serves only this repo. Record the PR in the table. After a merge, the local version goes at the next pin bump.
+Take one entry from `docs/UPSTREAM-BUGS.md`, search upstream for duplicates, and branch from upstream `master`, never from a local branch that carries this repo's changes. Leave out `LOCAL UB` comments and everything that serves only this repo. Record the PR in the table. After a merge, the local version goes at the next pin bump.

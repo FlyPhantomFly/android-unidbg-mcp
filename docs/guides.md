@@ -43,7 +43,7 @@ and the class (for a static method) or the object it was called on. So for
 call_symbol { module_name: "libjnidispatch.so",
               symbol_name: "Java_com_sun_jna_Native_getNativeVersion",
               args: ["env", "jclass:com/sun/jna/Native"] }
-  ret=0x268f106e jobject class java/lang/String: 4.0.1
+  ret=0x1000a5 jobject class java/lang/String: 4.0.1
 ```
 
 Add the method's own arguments after those two. For example, a method that takes
@@ -119,7 +119,7 @@ address of the library:
 
 ```
 list_modules { filter: "libc.so" }
-  libc.so 0x12030000 0xf0000
+  libc.so 0x12030000 0xea000
 ```
 
 For the function at offset `0x651f8`, that gives `0x12030000 + 0x651f8`:
@@ -228,7 +228,7 @@ read_hook_log
   1 hook(s):
   0x12095ccc strtol(str, ptr, int) -> int  1 call(s)
   1 call(s) logged.
-  #1 strtol(0xe4fff700 "42", 0x0, 10) from libc.so+0x6520c = 42
+  #1 strtol(0xe4fff6d0 "42", 0x0, 10) from libc.so+0x6520c = 42
 ```
 
 For a function without a name, give `offset` in place of `symbol_name`. Add 1 to it
@@ -251,7 +251,7 @@ call_symbol { module_name: "libc.so", symbol_name: "snprintf",
 
 read_hook_log { after: 1 }
   [...]
-  #2 snprintf(0x12217000, 32, 0xe4fff700 "%s-%d") from outside = 5, arg0 -> [69642d3432000000]
+  #2 snprintf(0x12217000, 32, 0xe4fff6d0 "%s-%d") from outside = 5, arg0 -> [69642d3432000000]
 ```
 
 `69642d3432` is "id-42" in hex. This is a quick way to collect the inputs and outputs
@@ -290,7 +290,7 @@ To follow an algorithm step by step, record it to a file:
 
 ```
 trace_to_file { module_name: "libc.so" }
-  Recording 0x12030000 - 0x120fffff to /tmp/unidbg-trace-[...].txt. [...]
+  Recording 0x12030000 - 0x120f2fff to /tmp/unidbg-trace-[...].txt. [...]
 
 call_symbol { module_name: "libc.so", symbol_name: "atoi", args: ["s:42"] }
   ret=0x2a (42)
@@ -336,7 +336,8 @@ disassembler:
 
 ```
 save_memory { module_name: "libc.so", file_name: "libc-memory.bin" }
-  Saved 983040 bytes from 0x12030000 to /tmp/libc-memory.bin
+  Saved 958464 bytes from 0x12030000 to /tmp/libc-memory.bin
+  65536 of them are not mapped and were saved as zeros.
 ```
 
 The file starts at the library's base, so a position in it is the same as the offset in
@@ -372,7 +373,7 @@ allocate_memory { data: "61626300" }
   0x12217000 (4 bytes, malloc) +data
 
 save_snapshot
-  Saved 3272 KiB in 13 mappings. restore_snapshot goes back to this point.
+  Saved 7104 KiB in 24 mappings. restore_snapshot goes back to this point.
 
 call_symbol { module_name: "libc.so", symbol_name: "strcpy", args: ["0x12217000", "s:xyz"] }
   ret=0x12217000 "xyz"

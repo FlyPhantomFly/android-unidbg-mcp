@@ -12,6 +12,7 @@ It describes version 1.15.0. To install the server, see
 - [The short version](#the-short-version)
 - [A few terms](#a-few-terms)
 - [What happens at startup](#what-happens-at-startup)
+- [Java that the library calls](#java-that-the-library-calls)
 - [The life of a tool call](#the-life-of-a-tool-call)
 - [Pausing at a breakpoint](#pausing-at-a-breakpoint)
 - [Slow and endless calls](#slow-and-endless-calls)
@@ -153,9 +154,9 @@ exactly what they held at that moment, so the agent can look at them:
 
 ```
 get_register { name: "X0" }
-  X0 = 0xe4fff700
+  X0 = 0xe4fff6d0
 
-read_string { address: "0xe4fff700" }
+read_string { address: "0xe4fff6d0" }
   "42" (2B)
 ```
 
@@ -323,7 +324,7 @@ A breakpoint is awkward for a function that is called hundreds of times, because
 call pauses. A hook writes a line to a log and lets the code go on:
 
 ```
-#1 strtol(0xe4fff700 "42", 0x0, 10) from libc.so+0x6520c = 42
+#1 strtol(0xe4fff6d0 "42", 0x0, 10) from libc.so+0x6520c = 42
 ```
 
 This says that `strtol` was called from offset `0x6520c` in `libc.so`, with the text

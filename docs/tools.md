@@ -56,10 +56,10 @@ address. On 64-bit targets, a call can have at most 8 floating-point arguments.
 Java objects that a function returns are described after their handle:
 
 ```
-ret=0x268f106e jobject class java/lang/String: 4.0.1
+ret=0x1000a5 jobject class java/lang/String: 4.0.1
 ```
 
-You can pass that handle, `"0x268f106e"`, to the next call. If you don't, the
+You can pass that handle, `"0x1000a5"`, to the next call. If you don't, the
 object is freed when that call starts.
 
 ## Status
@@ -156,7 +156,7 @@ for example to hook an address in the middle of a function.
 A line in the log looks like this:
 
 ```
-#1 strtol(0xe4fff700 "42", 0x0, 10) from libc.so+0x6520c = 42
+#1 strtol(0xe4fff6d0 "42", 0x0, 10) from libc.so+0x6520c = 42
 ```
 
 | In place of | You may see | Meaning |
@@ -395,6 +395,8 @@ enough, the save is refused and the previous snapshot stays. Start Java with a l
 If `load_library` fails, the emulator you had is still there, unchanged. After a
 restart, the server goes back to the library it was started with.
 
+[Guides](guides.md#try-many-inputs-from-the-same-state) shows how to use snapshots.
+
 ### Loading from an APK
 
 Give `load_library` the app's APK as `apk`, or start the server with
@@ -421,5 +423,3 @@ load_library { apk: "/home/me/app.apk", path: "libfoo.so" }
 unidbg's APK parser fails on some resource tables, notably ones made to break
 such tools. The library then still loads, with a warning that the version cannot
 be read.
-
-[Guides](guides.md#try-many-inputs-from-the-same-state) shows how to use them.
