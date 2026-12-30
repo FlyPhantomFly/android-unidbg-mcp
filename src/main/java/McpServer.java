@@ -531,6 +531,7 @@ public class McpServer {
             next.reportTo(server);
             current.reportTo(null); // closing its emulator would stop the server
             current = next;
+            answers.keepMisses();
             next.log();
         });
     }
@@ -573,6 +574,7 @@ public class McpServer {
                 throw new IllegalArgumentException("port must be between 1 and 65535, not " + port);
             }
             current = new Target(Spec.of(libPath, apkPath), emulator -> {});
+            answers.keepMisses();
             current.log();
         } catch (Throwable t) {
             System.err.println("[McpServer] cannot start with this configuration: " + t);

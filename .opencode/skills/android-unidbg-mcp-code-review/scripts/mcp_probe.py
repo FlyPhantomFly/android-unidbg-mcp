@@ -1922,6 +1922,42 @@ def java_answers(s):
     return all(seen.values()), f"wrong: {[k for k, v in seen.items() if not v]}"
 
 
+def java_misses(s):
+    """A load that is stopped keeps the emulator, and so its list of Java calls without an answer."""
+    sig = "probe/Missing->get()I"
+    def number(text):
+        return re.search(r"0x[0-9a-fA-F]+", text).group(0)
+    def call(address, *args):
+        return s.tool("call_function", address=address, args=list(args))
+    def deref(address):
+        return re.search(r"\[1\] (0x[0-9a-fA-F]+)", s.tool("read_pointer", address=address)).group(1)
+    buf = number(s.tool("allocate_memory", size=8))
+    s.tool("call_symbol", module_name="libc.so", symbol_name="memcpy", args=[buf, "env", "8"])
+    table = int(deref(buf), 16)  # JNIEnv is a pointer to the table of JNI functions
+    function = lambda index: deref(hex(table + index * 8))
+    method = number(call(function(113), "env", "jclass:probe/Missing", "s:get", "s:()I"))  # GetStaticMethodID
+    call(function(129), "env", "jclass:probe/Missing", method)  # CallStaticIntMethod
+    seen = {"listed": sig in s.tool("list_java_calls")}
+    # A load that is stopped in JNI_OnLoad, so past the point where the new emulator has its JNI
+    at, base = (int(x, 16) for x in (re.search(r"@ 0x(\w+)", s.tool("find_symbol", module_name="libjnidispatch.so", symbol_name="JNI_OnLoad"))[1],
+                                    re.search(r"libjnidispatch\.so 0x(\w+)", s.tool("list_modules"))[1]))
+    with open(s.lib, "rb") as f:
+        data = bytearray(f.read())
+    data[at - base:at - base + 4] = b"\0\0\0\x14"  # b .
+    loops = os.path.join(s.cwd.name, "loops.so")
+    with open(loops, "wb") as f:
+        f.write(data)
+    with ThreadPoolExecutor(1) as pool:
+        load = pool.submit(s.tool, "load_library", 40, path=loops)
+        time.sleep(4)
+        s.tool("stop_execution", 15)
+        seen["load stopped"] = "STOPPED" in (load.result() or "")
+    seen["kept"] = sig in s.tool("list_java_calls")
+    s.tool("reset_emulator", 30)
+    seen["new emulator starts empty"] = sig not in s.tool("list_java_calls")
+    return all(seen.values()), f"wrong: {[k for k, v in seen.items() if not v]}"
+
+
 def make_apk(path, sample, libs):
     """An APK with the manifest of unidbg's sample and the given libraries: {"arm64-v8a": file, ...}."""
     with zipfile.ZipFile(sample) as src, zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as dst:
@@ -1988,7 +2024,7 @@ def main():
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
              protocol, mcp_endpoint, threads, preemption, jni_refs, sse_leak, floats, float_registers, jni_natives, trace_file, trace_analysis, temporary_over_permanent, pointer_depth, args_as_text, abandoned_poll,
              lock_left, abandoned_call, undefined_instruction, trace_resume, value_types, odd_addresses, trace_shutdown, trace_shutdown_ktr,
-             reset, load_other, reset_busy, snapshot, snapshot_maps, reserved_snapshot, snapshot_speed, hooks, hooks_busy, hook_speed, memory_file, java_answers]
+             reset, load_other, reset_busy, snapshot, snapshot_maps, reserved_snapshot, snapshot_speed, hooks, hooks_busy, hook_speed, memory_file, java_answers, java_misses]
     if not a.skip_pipe:
         cases.insert(0, pipe_fill)
 

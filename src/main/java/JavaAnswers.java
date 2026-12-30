@@ -16,7 +16,9 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Fixed answers to Java methods and fields that the native code reaches through JNI and that unidbg's AbstractJni does not
@@ -28,7 +30,9 @@ final class JavaAnswers {
     /** Kept across reset_emulator and load_library: they describe the app, not one emulator. */
     private final Map<String, Answer> answers = new LinkedHashMap<>();
     /** Signatures that had no answer since the current emulator started, with how often and the last first argument. */
-    private final Map<String, Miss> misses = new LinkedHashMap<>();
+    private Map<String, Miss> misses = new LinkedHashMap<>();
+    /** Those of the newest emulator, which {@link #keepMisses} makes current once its library has loaded. */
+    private Map<String, Miss> loading = misses;
 
     private static final int MAX_MISSES = 200;
 
@@ -65,17 +69,23 @@ final class JavaAnswers {
 
     /** The JNI for a new VM: the user's answers first, then AbstractJni. */
     synchronized Jni jni() {
-        misses.clear();
+        Map<String, Miss> own = new LinkedHashMap<>();
+        loading = own;
         Jni delegate = new AbstractJni() {};
-        InvocationHandler handler = (proxy, method, args) -> invoke(delegate, method, args);
+        InvocationHandler handler = (proxy, method, args) -> invoke(delegate, own, method, args);
         return (Jni) Proxy.newProxyInstance(JavaAnswers.class.getClassLoader(), new Class<?>[]{Jni.class}, handler);
+    }
+
+    /** The emulator of the last {@link #jni} replaces the old one: list its misses from now on. */
+    synchronized void keepMisses() {
+        misses = loading;
     }
 
     private static boolean answerable(String name) {
         return name.startsWith("call") || name.startsWith("get") || name.startsWith("set") || name.startsWith("newObject") || "allocObject".equals(name);
     }
 
-    private Object invoke(Jni delegate, Method method, Object[] args) throws Throwable {
+    private Object invoke(Jni delegate, Map<String, Miss> own, Method method, Object[] args) throws Throwable {
         String signature = null;
         VarArg varArg = null;
         if (args != null && args.length >= 3 && args[0] instanceof BaseVM && answerable(method.getName())) {
@@ -102,7 +112,7 @@ final class JavaAnswers {
         } catch (InvocationTargetException e) {
             Throwable cause = e.getCause();
             if (signature != null && cause instanceof UnsupportedOperationException) {
-                missed(signature, varArg);
+                missed(own, signature, varArg);
             }
             throw cause;
         }
@@ -160,7 +170,7 @@ final class JavaAnswers {
         throw new IllegalStateException(type.toString());
     }
 
-    private synchronized void missed(String signature, VarArg varArg) {
+    private synchronized void missed(Map<String, Miss> misses, String signature, VarArg varArg) {
         Miss miss = misses.get(signature);
         if (miss == null) {
             if (misses.size() >= MAX_MISSES) {
@@ -388,7 +398,9 @@ final class JavaAnswers {
         if (failure == null) {
             return null;
         }
-        for (String signature : misses.keySet()) {
+        Set<String> signatures = new LinkedHashSet<>(loading.keySet());
+        signatures.addAll(misses.keySet());
+        for (String signature : signatures) {
             if (failure.contains(signature)) {
                 return "The Java " + (isMethod(signature) ? "method " : "field ") + signature + " has no answer: set_java_answer can supply the device's value.";
             }
