@@ -195,14 +195,14 @@ This is only for people who change unidbg itself. You can run the server from an
 unidbg source tree, without the jar. These commands assume that unidbg is in
 `~/github/unidbg` and this repo in `~/github/android-unidbg-mcp`.
 
-The server is written for unidbg commit `7ce5a0a01b`, so base your changes on that
+The server is written for unidbg commit `ad4004cc6c`, so base your changes on that
 one. With older or newer versions, it may not compile.
 
 Build unidbg once:
 
 ```bash
 cd ~/github/unidbg
-git checkout 7ce5a0a01b   # or your own branch, based on it
+git checkout ad4004cc6c   # or your own branch, based on it
 ./mvnw install -DskipTests -Dgpg.skip=true
 ```
 

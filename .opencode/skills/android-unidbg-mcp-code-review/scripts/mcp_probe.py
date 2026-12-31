@@ -305,6 +305,20 @@ def memory_edges(s):
     return all(found), f"{'module/range/' if cxx else '(no libc++.so to search) '}string/unterminated string/unmapped: {found}"
 
 
+def zero_length_syscalls(s):
+    """mprotect and munmap take no page for a length of 0, as on Linux."""
+    c = dict(module_name="libc.so")
+    call = lambda name, *args: s.tool("call_symbol", symbol_name=name, args=list(args), **c) or ""
+    addr = re.search(r"0x\w+", s.tool("allocate_memory", size=0x1000, runtime=True))[0]
+    page = lambda: next((l for l in (s.tool("list_memory_map") or "").splitlines() if l.startswith(addr + "-")), "")
+    seen = []
+    seen.append("ret=0x0" in call("mprotect", addr, "0", "0") and "rw-" in page())
+    seen.append("ret=0xffffffff" in call("mprotect", hex(int(addr, 16) + 1), "0", "0") and "rw-" in page())
+    seen.append("ret=0xffffffff" in call("munmap", addr, "0"))
+    seen.append("Failed" not in (s.tool("read_memory", address=addr, size=4) or "Failed") and "rw-" in page())
+    return all(seen), f"aligned/unaligned mprotect len 0, munmap len 0, page kept: {seen}"
+
+
 def odd_values(s):
     """Values that used to be taken for something else without a word."""
     c = dict(module_name="libc.so")
@@ -2018,7 +2032,7 @@ def main():
     a = ap.parse_args()
     a.jar, a.lib = os.path.abspath(a.jar), os.path.abspath(a.lib)
     a.apk_sample = os.path.abspath(os.path.expanduser(a.apk_sample or os.path.join(a.jna, "..", "apk", "with_resources.apk")))
-    cases = [catalog, call, loopback_only, web_origin, assemble_address, step_out_late, slow_tool, memory_edges, odd_values, unknown_params, call_data, patch_after_run, breakpoint_twice, patch_breakpoint, busy_pauses,
+    cases = [catalog, call, loopback_only, web_origin, assemble_address, step_out_late, slow_tool, memory_edges, zero_length_syscalls, odd_values, unknown_params, call_data, patch_after_run, breakpoint_twice, patch_breakpoint, busy_pauses,
              breakpoint_cycle, stepping, tracing, edit_while_paused, idle_resume, long_call, null_call, bad_input, failed_malloc, large_malloc,
              wide_search, leftover_stop, late_resume, stop_call, memory_trace, event_limit, failed_call, schemas, missing_args, stop_then_use,
              double_resume, step_leftover, step_interrupted, version, stop_alloc, unmapped_breakpoint,
@@ -2033,7 +2047,7 @@ def main():
     jobs += [("bad_config", bad_config, None), ("sdk36", sdk36, None), ("system_libraries", system_libraries, None), ("snapshot_memory", snapshot_memory, None), ("memory_file_dir", memory_file_dir, None), ("apk", apk, None), ("arm32", arm32, jna("armeabi-v7a")),
              ("assemble_thumb", assemble_thumb, jna("armeabi-v7a"))]
     jobs += [(c.__name__ + "_32", c, jna("armeabi-v7a")) for c in (floats, float_registers, memory_trace, jni_natives, trace_file, trace_analysis, temporary_over_permanent, pointer_depth,
-                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, snapshot_maps, hooks, hooks_busy, memory_file, java_answers)]
+                                                                           lock_left, undefined_instruction, trace_resume, odd_addresses, trace_shutdown, reset, snapshot, snapshot_maps, hooks, hooks_busy, memory_file, java_answers, zero_length_syscalls)]
     jobs.append(("load_hangs", load_hangs, jna("arm64-v8a")))
     jobs += [("jni_" + abi, jni, jna(abi)) for abi in ("arm64-v8a", "armeabi-v7a")]
 
